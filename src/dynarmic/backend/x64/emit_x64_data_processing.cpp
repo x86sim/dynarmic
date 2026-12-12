@@ -967,6 +967,12 @@ static u32 GetImm32(Argument& arg, int bitsize) {
 }
 
 static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
+    if (bitsize == 64 && !ctx.folded_adds.empty() && ctx.IsFoldedAdd(inst)) {
+        // x86Sim: folded into the accesses that use it ([base + imm]): the value is base's register
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        ctx.reg_alloc.DefineValue(inst, args[0]);
+        return;
+    }
     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
     const auto overflow_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp);
     const auto nzcv_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp);

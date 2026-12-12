@@ -302,6 +302,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     }
     A64EmitContext ctx{conf, reg_alloc, block};
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+    FoldAddresses(ctx);
     code.SetCallFlag(&ctx.has_host_call);
     SCOPE_EXIT {
         code.SetCallFlag(nullptr);
@@ -334,8 +335,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     IR::Inst* prev_inst = nullptr;
     IR::Inst* prev_prev_inst = nullptr;
     // x86Sim: the block ends in a CheckBit terminal right after its last instruction (nothing emitted in between)
-    const IR::Terminal block_terminal = block.GetTerminal();
-    const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block_terminal) != nullptr && !conf.enable_cycle_counting &&
+    const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && !conf.enable_cycle_counting &&
                                    !conf.very_verbose_debugging_output;
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;

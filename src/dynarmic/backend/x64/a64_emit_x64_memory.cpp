@@ -13,6 +13,10 @@
 #include <mcl/scope_exit.hpp>
 #include <mcl/type_traits/integer_of_size.hpp>
 #include <xbyak/xbyak.h>
+#include <Zydis/Zydis.h>
+
+#include "dynarmic/ir/opcodes.h"
+#include "dynarmic/ir/basic_block.h"
 
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/abi.h"
@@ -109,6 +113,87 @@ void A64EmitX64::GenMemory128Accessors() {
 #endif
     code.ret();
     PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
+}
+
+// x86Sim: address folding. An Add64(base, imm) whose every use is the address of a plain (not ordered, not exclusive)
+// fastmem load or store becomes [base + imm] in each access: LDR/STR/LDUR/LDP/STP with an offset were an lea (or a
+// mov + add) into another register before the access. Only with unchecked fastmem (no inline range check on the
+// address) outside checked blocks. A fault of such an access is fixed up by FoldedFaultAdjust / EmitFoldedFixup.
+// X86SIM_A64_FOLD=0: off.
+void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
+    ctx.folded_adds.clear();
+    static const bool enabled = [] { const char* e = std::getenv("X86SIM_A64_FOLD"); return !e || std::atoi(e) != 0; }();
+    if (!enabled || !FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || conf.check_halt_on_memory_access ||
+        conf.page_table) {
+        return;
+    }
+    struct Candidate {
+        const IR::Inst* add;
+        s32 disp;
+        size_t uses;
+        bool other_use;
+    };
+    std::vector<Candidate> cands;
+    const auto find = [&](const IR::Inst* i) -> Candidate* {
+        for (auto& c : cands) {
+            if (c.add == i) {
+                return &c;
+            }
+        }
+        return nullptr;
+    };
+    const auto plain_access = [&](IR::Inst& inst) {
+        size_t acc;
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::A64ReadMemory8:
+        case IR::Opcode::A64ReadMemory16:
+        case IR::Opcode::A64ReadMemory32:
+        case IR::Opcode::A64ReadMemory64:
+        case IR::Opcode::A64ReadMemory128:
+            acc = 2;
+            break;
+        case IR::Opcode::A64WriteMemory8:
+        case IR::Opcode::A64WriteMemory16:
+        case IR::Opcode::A64WriteMemory32:
+        case IR::Opcode::A64WriteMemory64:
+        case IR::Opcode::A64WriteMemory128:
+            acc = 3;
+            break;
+        default:
+            return false;
+        }
+        return !IsOrdered(inst.GetArg(acc).GetAccType()) && (do_not_fastmem.empty() || ShouldFastmem(ctx, &inst).has_value());
+    };
+    for (auto& inst : ctx.block) {
+        if (!cands.empty()) {
+            const bool access = plain_access(inst);
+            for (size_t i = 0; i < inst.NumArgs(); i++) {
+                const IR::Value a = inst.GetArg(i);
+                if (a.IsImmediate()) {
+                    continue;
+                }
+                if (Candidate* c = find(a.GetInst())) {
+                    if (access && i == 1) {
+                        c->uses++;
+                    } else {
+                        c->other_use = true;
+                    }
+                }
+            }
+        }
+        if (inst.GetOpcode() == IR::Opcode::Add64 && !inst.GetArg(0).IsImmediate() && inst.GetArg(1).IsImmediate() &&
+            inst.GetArg(2).IsImmediate() && !inst.GetArg(2).GetU1() && !inst.HasAssociatedPseudoOperation()) {
+            const s64 d = static_cast<s64>(inst.GetArg(1).GetImmediateAsU64());
+            if (d != 0 && d > -s64(0x7FFF'FFFF) && d <= s64(0x7FFF'FFFF)) {
+                cands.push_back({&inst, static_cast<s32>(d), 0, false});
+            }
+        }
+    }
+    for (const auto& c : cands) {
+        if (!c.other_use && c.uses && c.uses == c.add->UseCount()) {
+            ctx.folded_adds.emplace_back(c.add, c.disp);
+        }
+    }
 }
 
 void A64EmitX64::GenFastmemFallbacks() {

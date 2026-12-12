@@ -68,6 +68,30 @@ struct EmitContext {
     IR::Block& block;
 
     std::vector<std::function<void()>> deferred_emits;
+
+    // x86Sim: Add64(base, imm) values only used as the address of plain fastmem loads / stores, and their imm. The
+    // add emits nothing (its value is base's register) and each access is [base + imm] (A64EmitX64::FoldAddresses).
+    std::vector<std::pair<const IR::Inst*, s32>> folded_adds;
+    s32 FoldedDisp(const IR::Value& v) const {
+        if (folded_adds.empty() || v.IsImmediate()) {
+            return 0;
+        }
+        const IR::Inst* i = v.GetInst();
+        for (const auto& [a, d] : folded_adds) {
+            if (a == i) {
+                return d;
+            }
+        }
+        return 0;
+    }
+    bool IsFoldedAdd(const IR::Inst* i) const {
+        for (const auto& [a, d] : folded_adds) {
+            if (a == i) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 using SharedLabel = std::shared_ptr<Xbyak::Label>;

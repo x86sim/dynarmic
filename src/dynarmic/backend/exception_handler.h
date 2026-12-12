@@ -34,6 +34,10 @@ namespace Dynarmic::Backend {
 struct FakeCall {
     u64 call_rip;
     u64 ret_rip;
+    // x86Sim: before the call, add adjust_by to this GPR (Xbyak index; -1: none): a folded [base + disp] access whose
+    // fallback reads the address from base (the ret_rip stub subtracts it again)
+    int adjust_reg = -1;
+    s64 adjust_by = 0;
 };
 #elif defined(MCL_ARCHITECTURE_ARM64)
 struct FakeCall {

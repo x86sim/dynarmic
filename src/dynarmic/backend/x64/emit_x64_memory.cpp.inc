@@ -41,6 +41,7 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
         .call_rip = iter->callback,
         .ret_rip = iter->resume_rip,
     };
+    FoldedFaultAdjust(rip_, result);
 
     if (const auto mit = fastmem_recompile_markers.find(rip_); mit != fastmem_recompile_markers.end()) {
         const auto marker = mit->second;
@@ -49,6 +50,47 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
     }
 
     return result;
+}
+
+// x86Sim: a folded access ([base + disp], EmitContext::folded_adds) faulted: its fallback reads the address from base,
+// so base gets + disp first, and the access's resume stub (lea base, [base - disp]; jmp back) takes it off again. The
+// stub marks the site: without one (an access through [base] alone, or with a displacement of its own) nothing changes.
+void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(rip), 15, &ins, ops))) {
+        return;
+    }
+    const ZydisDecodedOperand* mem = nullptr;
+    for (size_t i = 0; i < ins.operand_count_visible; i++) {
+        if (ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            mem = &ops[i];
+        }
+    }
+    if (!mem || mem->mem.disp.value == 0 || mem->mem.index != ZYDIS_REGISTER_NONE || ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, mem->mem.base) != 64) {
+        return;
+    }
+    ZydisDecodedInstruction lea;
+    ZydisDecodedOperand lops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(fc.ret_rip), 15, &lea, lops)) || lea.mnemonic != ZYDIS_MNEMONIC_LEA ||
+        lops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || lops[0].reg.value != mem->mem.base || lops[1].type != ZYDIS_OPERAND_TYPE_MEMORY ||
+        lops[1].mem.base != mem->mem.base || lops[1].mem.index != ZYDIS_REGISTER_NONE || lops[1].mem.disp.value != -mem->mem.disp.value) {
+        return;
+    }
+    fc.adjust_reg = ZydisRegisterGetId(mem->mem.base);
+    fc.adjust_by = mem->mem.disp.value;
+}
+
+// x86Sim: the resume stub of a folded access (see FoldedFaultAdjust), out of line with the block's deferred code
+void AxxEmitX64::EmitFoldedFixup(AxxEmitContext& ctx, u64 loc, Xbyak::Reg64 vaddr, s32 disp, SharedLabel end, u64 fallback) {
+    ctx.deferred_emits.emplace_back([=, this] {
+        const u64 fixup = mcl::bit_cast<u64>(code.getCurr());
+        code.lea(vaddr, ptr[vaddr - disp]);
+        code.jmp(*end, code.T_NEAR);
+        fastmem_patch_info.emplace(loc, FastmemPatchInfo{fixup, fallback});
+    });
 }
 
 template<std::size_t bitsize, auto callback>
@@ -86,6 +128,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
     }
 
+    const s32 disp = ctx.FoldedDisp(inst->GetArg(1));
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
 
@@ -98,15 +141,18 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use fastmem
         bool require_abort_handling = false;
         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        ASSERT(disp == 0 || (!require_abort_handling && !ordered));
 
-        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr + disp, ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
             code.L(*end);
             end_bound = true;
             const u64 loc = mcl::bit_cast<u64>(location);
-            fastmem_patch_info.emplace(loc, FastmemPatchInfo{
+            if (disp != 0) {
+                EmitFoldedFixup(ctx, loc, vaddr, disp, end, mcl::bit_cast<u64>(wrapped_fn));
+            } else fastmem_patch_info.emplace(loc, FastmemPatchInfo{
                 mcl::bit_cast<u64>(code.getCurr()),
                 mcl::bit_cast<u64>(wrapped_fn),
             });
@@ -186,10 +232,18 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
     }
 
-    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
+    s32 disp = ctx.FoldedDisp(inst->GetArg(1));
+    Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
+    if (disp != 0 && bitsize != 128 && value_idx == vaddr.getIdx()) {
+        // x86Sim: the value is the base (str x1, [x1, #8]): the fault fixup would change it too
+        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
+        code.lea(tmp, ptr[vaddr + disp]);
+        vaddr = tmp;
+        disp = 0;
+    }
 
     const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
@@ -200,15 +254,18 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use fastmem
         bool require_abort_handling = false;
         const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        ASSERT(disp == 0 || (!require_abort_handling && !ordered));
 
-        const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr + disp, value_idx, ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
             code.L(*end);
             end_bound = true;
             const u64 loc = mcl::bit_cast<u64>(location);
-            fastmem_patch_info.emplace(loc, FastmemPatchInfo{
+            if (disp != 0) {
+                EmitFoldedFixup(ctx, loc, vaddr, disp, end, mcl::bit_cast<u64>(wrapped_fn));
+            } else fastmem_patch_info.emplace(loc, FastmemPatchInfo{
                 mcl::bit_cast<u64>(code.getCurr()),
                 mcl::bit_cast<u64>(wrapped_fn),
             });
