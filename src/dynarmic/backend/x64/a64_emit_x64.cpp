@@ -112,6 +112,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     atomic_patch_sites = conf.shared_translations;
     GenMemory128Accessors();
     GenFastmemFallbacks();
+    GenFoldedFixups();
     GenTerminalHandlers();
     code.PreludeComplete();
     ClearFastDispatchTable();
@@ -499,8 +500,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
 
     code.test(rax, rax);
     code.jz(nil_path, Near);
-    code.test(rax, rax);
-    code.js(tagged_path, Near);  // MSB set ⇒ tagged
+    code.js(tagged_path, Near);  // MSB set ⇒ tagged (the test's SF)
 
     // cls = *obj & isa_mask (TBI on the object pointer). Masks >32-bit need a register.
     code.mov(rdx, rax);
@@ -2615,6 +2615,8 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     const auto addr = qword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)];
     if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
+    } else if (EmitContext::IsZeroExtended32(inst->GetArg(1)) && args[1].IsInGpr()) {
+        code.mov(addr, ctx.reg_alloc.UseGpr(args[1]));  // x86Sim: zero-extended already
     } else {
         // TODO: zext tracking, xmm variant
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(args[1]);

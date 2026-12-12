@@ -28,6 +28,8 @@
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/ir/location_descriptor.h"
+#include "dynarmic/ir/microinstruction.h"
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/terminal.h"
 
 namespace Dynarmic::IR {
@@ -83,6 +85,30 @@ struct EmitContext {
             }
         }
         return 0;
+    }
+    // x86Sim: a U32 value whose producer writes a 32-bit register (so bits 32-63 of its host register are zero; spills
+    // and moves keep all 64 bits)
+    static bool IsZeroExtended32(const IR::Value& v) {
+        if (v.IsImmediate()) {
+            return false;
+        }
+        switch (v.GetInst()->GetOpcode()) {
+        case IR::Opcode::A64GetW:
+        case IR::Opcode::A64ReadMemory8:
+        case IR::Opcode::A64ReadMemory16:
+        case IR::Opcode::A64ReadMemory32:
+        case IR::Opcode::Add32:
+        case IR::Opcode::Sub32:
+        case IR::Opcode::And32:
+        case IR::Opcode::Or32:
+        case IR::Opcode::Eor32:
+        case IR::Opcode::ConditionalSelect32:
+        case IR::Opcode::ZeroExtendByteToWord:
+        case IR::Opcode::ZeroExtendHalfToWord:
+            return true;
+        default:
+            return false;
+        }
     }
     bool IsFoldedAdd(const IR::Inst* i) const {
         for (const auto& [a, d] : folded_adds) {

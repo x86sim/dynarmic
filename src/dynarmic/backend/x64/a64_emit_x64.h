@@ -297,7 +297,9 @@ protected:
     // x86Sim: folded [base + disp] accesses (EmitContext::folded_adds)
     void FoldAddresses(A64EmitContext& ctx);
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
-    void EmitFoldedFixup(A64EmitContext& ctx, u64 loc, Xbyak::Reg64 vaddr, s32 disp, SharedLabel end, u64 fallback);
+    void GenFoldedFixups();
+    std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;
+    std::array<u64, 16> folded_fixups{};
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);

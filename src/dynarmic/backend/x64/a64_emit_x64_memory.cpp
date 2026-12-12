@@ -118,7 +118,7 @@ void A64EmitX64::GenMemory128Accessors() {
 // x86Sim: address folding. An Add64(base, imm) whose every use is the address of a plain (not ordered, not exclusive)
 // fastmem load or store becomes [base + imm] in each access: LDR/STR/LDUR/LDP/STP with an offset were an lea (or a
 // mov + add) into another register before the access. Only with unchecked fastmem (no inline range check on the
-// address) outside checked blocks. A fault of such an access is fixed up by FoldedFaultAdjust / EmitFoldedFixup.
+// address) outside checked blocks. A fault of such an access is fixed up by FoldedFaultAdjust / GenFoldedFixups.
 // X86SIM_A64_FOLD=0: off.
 void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
     ctx.folded_adds.clear();
@@ -127,22 +127,10 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
         conf.page_table) {
         return;
     }
-    struct Candidate {
-        const IR::Inst* add;
-        s32 disp;
-        size_t uses;
-        bool other_use;
-    };
-    std::vector<Candidate> cands;
-    const auto find = [&](const IR::Inst* i) -> Candidate* {
-        for (auto& c : cands) {
-            if (c.add == i) {
-                return &c;
-            }
-        }
-        return nullptr;
-    };
-    const auto plain_access = [&](IR::Inst& inst) {
+    // Counts, per eligible Add64, its uses as such an address; it folds when that is all its uses
+    std::vector<std::pair<const IR::Inst*, size_t>>& uses = fold_scratch;
+    uses.clear();
+    for (auto& inst : ctx.block) {
         size_t acc;
         switch (inst.GetOpcode()) {
         case IR::Opcode::A64ReadMemory8:
@@ -160,39 +148,51 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
             acc = 3;
             break;
         default:
-            return false;
+            continue;
         }
-        return !IsOrdered(inst.GetArg(acc).GetAccType()) && (do_not_fastmem.empty() || ShouldFastmem(ctx, &inst).has_value());
-    };
-    for (auto& inst : ctx.block) {
-        if (!cands.empty()) {
-            const bool access = plain_access(inst);
-            for (size_t i = 0; i < inst.NumArgs(); i++) {
-                const IR::Value a = inst.GetArg(i);
-                if (a.IsImmediate()) {
-                    continue;
-                }
-                if (Candidate* c = find(a.GetInst())) {
-                    if (access && i == 1) {
-                        c->uses++;
-                    } else {
-                        c->other_use = true;
-                    }
-                }
+        const IR::Value addr = inst.GetArg(1);
+        if (addr.IsImmediate() || IsOrdered(inst.GetArg(acc).GetAccType()) || (!do_not_fastmem.empty() && !ShouldFastmem(ctx, &inst))) {
+            continue;
+        }
+        const IR::Inst* add = addr.GetInst();
+        if (add->GetOpcode() != IR::Opcode::Add64 || add->GetArg(0).IsImmediate() || !add->GetArg(1).IsImmediate() ||
+            !add->GetArg(2).IsImmediate() || add->GetArg(2).GetU1() || add->HasAssociatedPseudoOperation()) {
+            continue;
+        }
+        const s64 d = static_cast<s64>(add->GetArg(1).GetImmediateAsU64());
+        if (d == 0 || d <= -s64(0x7FFF'FFFF) || d > s64(0x7FFF'FFFF)) {
+            continue;
+        }
+        bool found = false;
+        for (auto& [a, n] : uses) {
+            if (a == add) {
+                n++;
+                found = true;
+                break;
             }
         }
-        if (inst.GetOpcode() == IR::Opcode::Add64 && !inst.GetArg(0).IsImmediate() && inst.GetArg(1).IsImmediate() &&
-            inst.GetArg(2).IsImmediate() && !inst.GetArg(2).GetU1() && !inst.HasAssociatedPseudoOperation()) {
-            const s64 d = static_cast<s64>(inst.GetArg(1).GetImmediateAsU64());
-            if (d != 0 && d > -s64(0x7FFF'FFFF) && d <= s64(0x7FFF'FFFF)) {
-                cands.push_back({&inst, static_cast<s32>(d), 0, false});
-            }
+        if (!found) {
+            uses.emplace_back(add, 1);
         }
     }
-    for (const auto& c : cands) {
-        if (!c.other_use && c.uses && c.uses == c.add->UseCount()) {
-            ctx.folded_adds.emplace_back(c.add, c.disp);
+    for (const auto& [a, n] : uses) {
+        if (n == a->UseCount()) {
+            ctx.folded_adds.emplace_back(a, static_cast<s32>(a->GetArg(1).GetImmediateAsU64()));
         }
+    }
+}
+
+// x86Sim: see FoldedFaultAdjust. Entered by the fallback's ret with [rsp] = the access's resume rip and
+// [rsp + 8] = the displacement the fault handler added to the base register.
+void A64EmitX64::GenFoldedFixups() {
+    for (int i = 0; i < 16; i++) {
+        if (i == 4 || i == 15) {  // rsp, r15 (the JitState) never hold an address
+            continue;
+        }
+        code.align();
+        folded_fixups[i] = code.getCurr<u64>();
+        code.sub(Xbyak::Reg64{i}, code.qword[rsp + 8]);
+        code.ret(8);
     }
 }
 
