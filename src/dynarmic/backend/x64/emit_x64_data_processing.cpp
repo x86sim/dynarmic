@@ -104,7 +104,29 @@ void EmitX64::EmitMostSignificantBit(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
+// x86Sim: see EmitX64::check_bit_flag_only: the flag alone (the value defined is not read)
+static bool EmitCheckBitFlagOnly(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bool only, bool test_bit) {
+    if (!only) {
+        return false;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Reg64 unused = ctx.reg_alloc.ScratchGpr();
+    const Xbyak::Reg64 value = ctx.reg_alloc.UseGpr(args[0]);
+    if (test_bit) {
+        code.bt(value, args[1].GetImmediateU8());
+    } else if (inst->GetOpcode() == IR::Opcode::IsZero32) {
+        code.test(value.cvt32(), value.cvt32());
+    } else {
+        code.test(value, value);
+    }
+    ctx.reg_alloc.DefineValue(inst, unused);
+    return true;
+}
+
 void EmitX64::EmitIsZero32(EmitContext& ctx, IR::Inst* inst) {
+    if (EmitCheckBitFlagOnly(code, ctx, inst, check_bit_flag_only, false)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
     // TODO: Flag optimization
@@ -115,6 +137,9 @@ void EmitX64::EmitIsZero32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitIsZero64(EmitContext& ctx, IR::Inst* inst) {
+    if (EmitCheckBitFlagOnly(code, ctx, inst, check_bit_flag_only, false)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     // TODO: Flag optimization
@@ -125,6 +150,9 @@ void EmitX64::EmitIsZero64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
+    if (EmitCheckBitFlagOnly(code, ctx, inst, check_bit_flag_only, true)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     ASSERT(args[1].IsImmediate());
@@ -134,19 +162,24 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
-static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned) {
+// x86Sim: host_flags: the host flags are the guest NZCV (EmitX64::host_flags_hold_nzcv, Perf 21 layout: C not
+// inverted) and cover the condition: CMP + CSEL / CSET / CSINC branch-free without reloading the stored NZCV.
+static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, bool host_flags) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg32 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32();
+    const bool load = !host_flags;
+    const Xbyak::Reg32 nzcv = load ? ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32() : Xbyak::Reg32{0};
     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(args[2]).changeBit(bitsize);
 
-    if (nzcv_pinned) {
-        code.mov(nzcv, *nzcv_pinned);
-    } else {
-        code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
-    }
+    if (load) {
+        if (nzcv_pinned) {
+            code.mov(nzcv, *nzcv_pinned);
+        } else {
+            code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        }
 
-    code.LoadRequiredFlagsForCondFromRax(args[0].GetImmediateCond());
+        code.LoadRequiredFlagsForCondFromRax(args[0].GetImmediateCond());
+    }
 
     switch (args[0].GetImmediateCond()) {
     case IR::Cond::EQ:
@@ -203,15 +236,15 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
 }
 
 void EmitX64::EmitConditionalSelect32(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()));
 }
 
 void EmitX64::EmitConditionalSelect64(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()));
 }
 
 void EmitX64::EmitConditionalSelectNZCV(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()));
 }
 
 static void EmitExtractRegister(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit_size) {
@@ -920,6 +953,19 @@ static Xbyak::Reg64 DoNZCV(BlockOfCode& code, RegAlloc& reg_alloc, IR::Inst* nzc
     return nzcv;
 }
 
+// x86Sim: an immediate second operand the x64 instruction can take: any U32 for 32-bit ops, a sign-extended imm32 for
+// 64-bit ones (64-bit CMP / ADDS / SUBS with an immediate, CMP x, #0 included, loaded it into a register first)
+static bool HasImm32(Argument& arg, int bitsize) {
+    if (!arg.IsImmediate()) {
+        return false;
+    }
+    return bitsize == 32 ? arg.GetType() == IR::Type::U32 : arg.FitsInImmediateS32();
+}
+
+static u32 GetImm32(Argument& arg, int bitsize) {
+    return bitsize == 32 ? arg.GetImmediateU32() : u32(arg.GetImmediateS32());
+}
+
 static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
     const auto overflow_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp);
@@ -954,8 +1000,8 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     const Xbyak::Reg8 carry = DoCarry(ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr().cvt8() : Xbyak::Reg8{-1};
 
-    if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    if (HasImm32(args[1], bitsize)) {
+        const u32 op_arg = GetImm32(args[1], bitsize);
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.stc();
@@ -1038,16 +1084,16 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     bool invert_output_carry = true;
 
     if (is_cmp) {
-        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-            const u32 op_arg = args[1].GetImmediateU32();
+        if (HasImm32(args[1], bitsize)) {
+            const u32 op_arg = GetImm32(args[1], bitsize);
             code.cmp(result, op_arg);
         } else {
             OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
             op_arg.setBit(bitsize);
             code.cmp(result, *op_arg);
         }
-    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    } else if (HasImm32(args[1], bitsize)) {
+        const u32 op_arg = GetImm32(args[1], bitsize);
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.sub(result, op_arg);

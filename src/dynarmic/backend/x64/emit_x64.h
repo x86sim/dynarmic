@@ -151,6 +151,15 @@ protected:
     bool host_flags_hold_nzcv = false;
     // x86Sim Perf 22: ZF is the check bit just set (SetCheckBit of an IsZero emitted right before, nothing since)
     bool host_zf_is_check_bit = false;
+    // x86Sim: CF is the check bit just set (SetCheckBit of a TestBit emitted right before, nothing since)
+    bool host_cf_is_check_bit = false;
+    // x86Sim: the IsZero / TestBit being emitted only feeds the SetCheckBit right after it, which is the block's last
+    // instruction before a CheckBit terminal: it sets the host flag only (no setcc), and that SetCheckBit stores nothing
+    bool check_bit_flag_only = false;
+    // x86Sim: whether the host flags as Perf 21 leaves them (C not inverted) answer cond directly (not HI / LS)
+    static bool HostFlagsCover(IR::Cond cond) {
+        return cond != IR::Cond::HI && cond != IR::Cond::LS;
+    }
 
     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
 
