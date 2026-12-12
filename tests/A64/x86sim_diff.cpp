@@ -10,6 +10,7 @@
  *     --interp N     interpret a block its first N runs (UserConfig::interpret_threshold; default 0: JIT only)
  *     --pin LIST     pinned guest registers (default 32,0,8 as libarm64jit; "none": no pinning)
  *     --disasm       print the host code of each case's blocks
+ *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
  *   dynarmic_x86sim_diff one FILE HEX...             write one sandbox case of these instructions
  *     --case N       only case N;  --from N: cases N and later;  --dump: print the final state instead of its hash
  * A case that crashes the process (an access no fastmem fallback covers, as LSE atomics on an unmapped address) ends
@@ -22,6 +23,7 @@
  * fetch outside them); one that does not end within 200 ms is reported as "timeout".
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -32,12 +34,17 @@
 #include <thread>
 #include <vector>
 
+#include <csignal>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <sys/time.h>
+#include <ucontext.h>
 
 #include <mcl/stdint.hpp>
 
 #include "../fuzz_util.h"
 #include "../rand_int.h"
+#include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/decoder/a64.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
@@ -291,6 +298,7 @@ int Run(const char* path, int argc, char** argv) {
     size_t from = 0;
     bool dump = false;
     bool disasm = false;
+    bool checked = false;
     std::array<s8, 4> pin{32, 0, 8, -1};
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
@@ -300,6 +308,8 @@ int Run(const char* path, int argc, char** argv) {
             only = std::strtol(argv[++i], nullptr, 0);
         } else if (a == "--from") {
             from = std::strtoul(argv[++i], nullptr, 0);
+        } else if (a == "--checked") {
+            checked = true;
         } else if (a == "--disasm") {
             disasm = true;
         } else if (a == "--dump") {
@@ -349,7 +359,7 @@ int Run(const char* path, int argc, char** argv) {
     conf.fastmem_address_space_bits = 47;
     conf.silently_mirror_fastmem = false;
     conf.fastmem_exclusive_access = true;
-    conf.fastmem_unchecked = true;
+    conf.fastmem_unchecked = !checked;
     conf.recompile_on_fastmem_failure = false;
     conf.recompile_on_exclusive_fastmem_failure = false;
     conf.unsafe_optimizations = true;
@@ -452,7 +462,9 @@ int Run(const char* path, int argc, char** argv) {
         h = Mix(h, jit.GetSP());
         h = Mix(h, jit.GetPC());
         h = Mix(h, jit.GetPstate() & 0xF000'0000);
-        h = Mix(h, jit.GetFpsr());
+        // the cumulative exception bits (IOC..IXC, IDC) are left out: they leak from case to case through the
+        // guest MXCSR copies SetFpsr does not reset (dynarmic as it was, not a codegen difference); QC is kept
+        h = Mix(h, jit.GetFpsr() & 0xF800'0000);
         h = Mix(h, jit.GetFpcr());
         h = Mix(h, tpidr);
         const u64* w = reinterpret_cast<const u64*>(g_sandbox);
@@ -466,9 +478,167 @@ int Run(const char* path, int argc, char** argv) {
     return 0;
 }
 
+// bench FILE OFFSET LEN [BLOCKS]: translation speed. Pretranslates blocks of real arm64 code (LEN bytes of FILE from
+// OFFSET, e.g. a dyld shared cache's text) from a seed every 256 bytes and every successor found, up to BLOCKS
+// (default 100000), and prints blocks, guest instructions and the time per block.
+class CodeEnv final : public A64::UserCallbacks {
+public:
+    const u8* code = nullptr;
+    u64 base = 0, len = 0;
+    std::optional<u32> MemoryReadCode(u64 a) override {
+        if (a < base || a + 4 > base + len) {
+            return 0xD4000001;
+        }
+        u32 w;
+        std::memcpy(&w, code + (a - base), 4);
+        return w;
+    }
+    u8 MemoryRead8(u64) override { return 0; }
+    u16 MemoryRead16(u64) override { return 0; }
+    u32 MemoryRead32(u64) override { return 0; }
+    u64 MemoryRead64(u64) override { return 0; }
+    A64::Vector MemoryRead128(u64) override { return {}; }
+    void MemoryWrite8(u64, u8) override {}
+    void MemoryWrite16(u64, u16) override {}
+    void MemoryWrite32(u64, u32) override {}
+    void MemoryWrite64(u64, u64) override {}
+    void MemoryWrite128(u64, A64::Vector) override {}
+    bool MemoryWriteExclusive8(u64, u8, u8) override { return true; }
+    bool MemoryWriteExclusive16(u64, u16, u16) override { return true; }
+    bool MemoryWriteExclusive32(u64, u32, u32) override { return true; }
+    bool MemoryWriteExclusive64(u64, u64, u64) override { return true; }
+    bool MemoryWriteExclusive128(u64, A64::Vector, A64::Vector) override { return true; }
+    void InterpreterFallback(u64, size_t) override {}
+    void CallSVC(u32) override {}
+    void ExceptionRaised(u64, A64::Exception) override {}
+    void AddTicks(u64) override {}
+    u64 GetTicksRemaining() override { return 0; }
+    u64 GetCNTPCT() override { return 0; }
+};
+
+// PROFILE=FILE: a SIGPROF sampler for bench (this machine may have no perf): each sample is the stack (frame-pointer
+// walk, 12 frames), written as hex addresses per line for llvm-symbolizer
+std::vector<std::array<u64, 12>> g_samples;
+std::atomic<size_t> g_nsamples{0};
+u64 g_stack_lo, g_stack_hi;
+void ProfHandler(int, siginfo_t*, void* uc) {
+    const size_t i = g_nsamples.fetch_add(1);
+    if (i >= g_samples.size()) {
+        return;
+    }
+    auto& s = g_samples[i];
+    s.fill(0);
+    const auto* m = &static_cast<ucontext_t*>(uc)->uc_mcontext;
+    s[0] = static_cast<u64>(m->gregs[REG_RIP]);
+    u64 fp = static_cast<u64>(m->gregs[REG_RBP]);
+    for (size_t k = 1; k < s.size() && fp >= g_stack_lo && fp + 16 <= g_stack_hi && (fp & 7) == 0; k++) {
+        const u64* f = reinterpret_cast<const u64*>(fp);
+        s[k] = f[1];
+        fp = f[0];
+    }
+}
+
+int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
+    const char* prof = std::getenv("PROFILE");
+    if (prof) {
+        pthread_attr_t at;
+        pthread_getattr_np(pthread_self(), &at);
+        void* lo;
+        size_t sz;
+        pthread_attr_getstack(&at, &lo, &sz);
+        g_stack_lo = reinterpret_cast<u64>(lo);
+        g_stack_hi = g_stack_lo + sz;
+        g_samples.resize(2'000'000);
+        struct sigaction sa{};
+        sa.sa_sigaction = ProfHandler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigaction(SIGPROF, &sa, nullptr);
+    }
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        std::perror(path);
+        return 1;
+    }
+    std::vector<u8> buf(len);
+    if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0 || std::fread(buf.data(), 1, len, f) != len) {
+        std::fprintf(stderr, "short read\n");
+        return 1;
+    }
+    std::fclose(f);
+    CodeEnv env;
+    env.code = buf.data();
+    env.base = 0x1'8000'0000ull + off;
+    env.len = len;
+    ExclusiveMonitor monitor{1};
+    static u64 tpidr = 0, tpidrro = 0;
+    A64::UserConfig conf{&env};
+    conf.global_monitor = &monitor;
+    conf.fastmem_pointer = 0;
+    conf.fastmem_address_space_bits = 47;
+    conf.silently_mirror_fastmem = false;
+    conf.fastmem_exclusive_access = true;
+    conf.fastmem_unchecked = true;
+    conf.recompile_on_fastmem_failure = false;
+    conf.recompile_on_exclusive_fastmem_failure = false;
+    conf.unsafe_optimizations = true;
+    conf.optimizations |= OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+    conf.enable_cycle_counting = false;
+    conf.tpidr_el0 = &tpidr;
+    conf.tpidrro_el0 = &tpidrro;
+    conf.pinned_regs = {32, 0, 8, -1};
+    conf.code_cache_size = 1024ull << 20;
+    A64::Jit jit{conf};
+    std::vector<u64> work, succ;
+    std::vector<bool> seen(len / 4);
+    for (u64 a = 0; a < len; a += 256) {
+        work.push_back(env.base + a);
+    }
+    std::reverse(work.begin(), work.end());
+    size_t blocks = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (prof) {
+        itimerval it{{0, 200}, {0, 200}};
+        setitimer(ITIMER_PROF, &it, nullptr);
+    }
+    while (!work.empty() && blocks < max_blocks) {
+        const u64 pc = work.back();
+        work.pop_back();
+        if (pc < env.base || pc >= env.base + len || (pc & 3) || seen[(pc - env.base) / 4]) {
+            continue;
+        }
+        seen[(pc - env.base) / 4] = true;
+        succ.clear();
+        if (jit.PretranslateCollect(A64::LocationDescriptor{pc, FP::FPCR{0}}.UniqueHash(), succ)) {
+            blocks++;
+        }
+        for (u64 s : succ) {
+            work.push_back(A64::LocationDescriptor{IR::LocationDescriptor{s}}.PC());
+        }
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (prof) {
+        itimerval it{};
+        setitimer(ITIMER_PROF, &it, nullptr);
+        FILE* o = std::fopen(prof, "w");
+        const size_t n = std::min(g_nsamples.load(), g_samples.size());
+        for (size_t i = 0; i < n; i++) {
+            for (u64 a : g_samples[i]) {
+                if (a) std::fprintf(o, "%llx ", (unsigned long long)a);
+            }
+            std::fprintf(o, "\n");
+        }
+        std::fclose(o);
+    }
+    std::printf("%zu blocks in %.3f s: %.2f us per block\n", blocks, s, s * 1e6 / double(blocks ? blocks : 1));
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 5 && std::string(argv[1]) == "bench") {
+        return Bench(argv[2], std::strtoull(argv[3], nullptr, 0), std::strtoull(argv[4], nullptr, 0), argc >= 6 ? std::strtoull(argv[5], nullptr, 0) : 100000);
+    }
     if (argc == 2 && std::string(argv[1]) == "size") {
         std::printf("%zu\n", sizeof(Case));
         return 0;
