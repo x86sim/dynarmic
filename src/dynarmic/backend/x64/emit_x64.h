@@ -28,6 +28,8 @@
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/ir/location_descriptor.h"
+#include "dynarmic/ir/microinstruction.h"
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/terminal.h"
 
 namespace Dynarmic::IR {
@@ -68,6 +70,54 @@ struct EmitContext {
     IR::Block& block;
 
     std::vector<std::function<void()>> deferred_emits;
+
+    // x86Sim: Add64(base, imm) values only used as the address of plain fastmem loads / stores, and their imm. The
+    // add emits nothing (its value is base's register) and each access is [base + imm] (A64EmitX64::FoldAddresses).
+    std::vector<std::pair<const IR::Inst*, s32>> folded_adds;
+    s32 FoldedDisp(const IR::Value& v) const {
+        if (folded_adds.empty() || v.IsImmediate()) {
+            return 0;
+        }
+        const IR::Inst* i = v.GetInst();
+        for (const auto& [a, d] : folded_adds) {
+            if (a == i) {
+                return d;
+            }
+        }
+        return 0;
+    }
+    // x86Sim: a U32 value whose producer writes a 32-bit register (so bits 32-63 of its host register are zero; spills
+    // and moves keep all 64 bits)
+    static bool IsZeroExtended32(const IR::Value& v) {
+        if (v.IsImmediate()) {
+            return false;
+        }
+        switch (v.GetInst()->GetOpcode()) {
+        case IR::Opcode::A64GetW:
+        case IR::Opcode::A64ReadMemory8:
+        case IR::Opcode::A64ReadMemory16:
+        case IR::Opcode::A64ReadMemory32:
+        case IR::Opcode::Add32:
+        case IR::Opcode::Sub32:
+        case IR::Opcode::And32:
+        case IR::Opcode::Or32:
+        case IR::Opcode::Eor32:
+        case IR::Opcode::ConditionalSelect32:
+        case IR::Opcode::ZeroExtendByteToWord:
+        case IR::Opcode::ZeroExtendHalfToWord:
+            return true;
+        default:
+            return false;
+        }
+    }
+    bool IsFoldedAdd(const IR::Inst* i) const {
+        for (const auto& [a, d] : folded_adds) {
+            if (a == i) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 using SharedLabel = std::shared_ptr<Xbyak::Label>;
@@ -151,6 +201,15 @@ protected:
     bool host_flags_hold_nzcv = false;
     // x86Sim Perf 22: ZF is the check bit just set (SetCheckBit of an IsZero emitted right before, nothing since)
     bool host_zf_is_check_bit = false;
+    // x86Sim: CF is the check bit just set (SetCheckBit of a TestBit emitted right before, nothing since)
+    bool host_cf_is_check_bit = false;
+    // x86Sim: the IsZero / TestBit being emitted only feeds the SetCheckBit right after it, which is the block's last
+    // instruction before a CheckBit terminal: it sets the host flag only (no setcc), and that SetCheckBit stores nothing
+    bool check_bit_flag_only = false;
+    // x86Sim: whether the host flags as Perf 21 leaves them (C not inverted) answer cond directly (not HI / LS)
+    static bool HostFlagsCover(IR::Cond cond) {
+        return cond != IR::Cond::HI && cond != IR::Cond::LS;
+    }
 
     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
 

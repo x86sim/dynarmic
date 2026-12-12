@@ -88,8 +88,17 @@ bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
     return true;
 }
 
-bool TranslatorVisitor::DMB(Imm<4> /*CRm*/) {
-    ir.DataMemoryBarrier();
+bool TranslatorVisitor::DMB(Imm<4> CRm) {
+    // x86Sim: x86-64 is TSO (no load-load, load-store or store-store reordering; the backend emits no non-temporal
+    // stores), so the inner/non-shareable load (DMB ISHLD/NSHLD) and store (DMB ISHST/NSHST) barriers need no host
+    // fence and only keep their place in the IR as an ordering point for nothing: they are dropped. Full and
+    // outer/system ones still go to the backend, which picks the fence (A64EmitX64::EmitA64DataMemoryBarrier).
+    const u8 crm = CRm.ZeroExtend<u8>();
+    const u8 types = crm & 3, domain = crm >> 2;
+    if ((types == 1 || types == 2) && (domain == 1 || domain == 2)) {
+        return true;
+    }
+    ir.DataMemoryBarrier(crm);
     return true;
 }
 

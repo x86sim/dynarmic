@@ -131,3 +131,15 @@ target_compile_options(dynarmic_tests PRIVATE ${DYNARMIC_CXX_FLAGS})
 target_compile_definitions(dynarmic_tests PRIVATE FMT_USE_USER_DEFINED_LITERALS=1)
 
 add_test(dynarmic_tests dynarmic_tests --durations yes)
+
+# x86Sim: differential codegen test (tests/A64/x86sim_diff.cpp): the same random cases on two builds print the same hashes
+if ("A64" IN_LIST DYNARMIC_FRONTENDS)
+    add_executable(dynarmic_x86sim_diff
+        A64/x86sim_diff.cpp
+        fuzz_util.cpp
+        fuzz_util.h
+    )
+    target_link_libraries(dynarmic_x86sim_diff PRIVATE dynarmic Boost::boost fmt::fmt merry::mcl)
+    target_include_directories(dynarmic_x86sim_diff PRIVATE . ../src)
+    target_compile_options(dynarmic_x86sim_diff PRIVATE ${DYNARMIC_CXX_FLAGS})
+endif()

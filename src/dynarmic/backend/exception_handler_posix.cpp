@@ -194,6 +194,20 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         if (iter != sig_handler->code_block_infos.end()) {
             FakeCall fc = iter->cb(CTX_RIP);
 
+#    if defined(__linux__)
+            if (fc.adjust_reg >= 0 && fc.adjust_reg < 16 && fc.adjust_reg != 4 && fc.fixup_rip) {
+                // Xbyak / x86 register numbers -> ucontext gregs
+                static constexpr int kGreg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                                  REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+                mctx.gregs[kGreg[fc.adjust_reg]] += fc.adjust_by;
+                CTX_RSP -= sizeof(u64);
+                *mcl::bit_cast<s64*>(CTX_RSP) = fc.adjust_by;
+                CTX_RSP -= sizeof(u64);
+                *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;
+                fc.ret_rip = fc.fixup_rip;
+            }
+#    endif
+
             CTX_RSP -= sizeof(u64);
             *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;
             CTX_RIP = fc.call_rip;

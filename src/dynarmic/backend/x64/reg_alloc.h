@@ -149,6 +149,10 @@ public:
 
     void EmitVerboseDebuggingOutput();
 
+    /// x86Sim: the host flags hold something live (EmitX64::host_flags_hold_nzcv): immediates are loaded with mov,
+    /// not xor (only flag-transparent instructions are emitted while this is set).
+    bool preserve_flags = false;
+
     /// x86Sim: when set, HostCall marks *host_call_flag so A64 persistable-cache can exclude the block.
     void SetHostCallFlag(bool* flag) { host_call_flag = flag; }
 

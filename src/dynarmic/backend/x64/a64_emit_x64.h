@@ -294,6 +294,12 @@ protected:
     std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
+    // x86Sim: folded [base + disp] accesses (EmitContext::folded_adds)
+    void FoldAddresses(A64EmitContext& ctx);
+    void FoldedFaultAdjust(u64 rip, FakeCall& fc);
+    void GenFoldedFixups();
+    std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;
+    std::array<u64, 16> folded_fixups{};
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);

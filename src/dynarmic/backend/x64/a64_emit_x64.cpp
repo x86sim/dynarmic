@@ -112,6 +112,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     atomic_patch_sites = conf.shared_translations;
     GenMemory128Accessors();
     GenFastmemFallbacks();
+    GenFoldedFixups();
     GenTerminalHandlers();
     code.PreludeComplete();
     ClearFastDispatchTable();
@@ -302,6 +303,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     }
     A64EmitContext ctx{conf, reg_alloc, block};
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+    FoldAddresses(ctx);
     code.SetCallFlag(&ctx.has_host_call);
     SCOPE_EXIT {
         code.SetCallFlag(nullptr);
@@ -330,10 +332,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     ASSERT(block.GetCondition() == IR::Cond::AL);
 
     host_flags_hold_nzcv = false;
+    host_cf_is_check_bit = false;
     IR::Inst* prev_inst = nullptr;
     IR::Inst* prev_prev_inst = nullptr;
+    // x86Sim: the block ends in a CheckBit terminal right after its last instruction (nothing emitted in between)
+    const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && !conf.enable_cycle_counting &&
+                                   !conf.very_verbose_debugging_output;
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
+        const IR::Opcode op = inst->GetOpcode();
 
         // x86Sim Perf 21: SetNZCV of GetNZCVFromOp(op) right after op and its pseudo-op leaves the host flags = NZCV
         bool flags_after = false;
@@ -342,13 +349,37 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
             flags_after = nz->GetOpcode() == IR::Opcode::GetNZCVFromOp && nz == prev_inst && !nz->GetArg(0).IsImmediate() &&
                           nz->GetArg(0).GetInst() == prev_prev_inst;
         }
-        // x86Sim: a side exit right after the SetNZCV of Perf 21 branches on the host flags, as a terminal does
-        host_flags_hold_nzcv = host_flags_hold_nzcv && inst->GetOpcode() == IR::Opcode::A64SideExitIf;
-        // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit
-        const bool zf_after = inst->GetOpcode() == IR::Opcode::A64SetCheckBit && !inst->GetArg(0).IsImmediate() &&
-                              inst->GetArg(0).GetInst() == prev_inst &&
-                              (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
+        // x86Sim: a side exit or a conditional select right after the SetNZCV of Perf 21 (or after instructions that
+        // only move registers since) uses the host flags. Those moves keep them: the register allocator loads
+        // immediates with mov meanwhile (RegAlloc::preserve_flags).
+        const bool flags_before = host_flags_hold_nzcv;
+        const bool select = op == IR::Opcode::ConditionalSelect32 || op == IR::Opcode::ConditionalSelect64 || op == IR::Opcode::ConditionalSelectNZCV;
+        const bool keeps_flags = select ? HostFlagsCover(inst->GetArg(0).GetCond())
+                                        : (op == IR::Opcode::A64GetW || op == IR::Opcode::A64GetX || op == IR::Opcode::A64GetSP ||
+                                           op == IR::Opcode::A64GetS || op == IR::Opcode::A64GetD || op == IR::Opcode::A64GetQ ||
+                                           op == IR::Opcode::A64SetW || op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetSP ||
+                                           op == IR::Opcode::Identity);
+        host_flags_hold_nzcv = flags_before && (op == IR::Opcode::A64SideExitIf || select || keeps_flags);
+        ctx.reg_alloc.preserve_flags = flags_before && keeps_flags;
+        // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit (TestBit: CF)
+        const bool check_of_prev = op == IR::Opcode::A64SetCheckBit && !inst->GetArg(0).IsImmediate() && inst->GetArg(0).GetInst() == prev_inst;
+        const bool zf_after = check_of_prev && (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
+        const bool cf_after = check_of_prev && prev_inst->GetOpcode() == IR::Opcode::TestBit;
+        // x86Sim: ... and when that SetCheckBit is the last instruction before a CheckBit terminal, the IsZero / TestBit
+        // sets the flag only and the SetCheckBit stores nothing (EmitX64::check_bit_flag_only)
+        {
+            const auto next = std::next(iter);
+            if (op == IR::Opcode::IsZero32 || op == IR::Opcode::IsZero64 || op == IR::Opcode::TestBit) {
+                check_bit_flag_only = ends_in_check_bit && inst->UseCount() == 1 && next != block.end() && std::next(next) == block.end() &&
+                                      next->GetOpcode() == IR::Opcode::A64SetCheckBit && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
+            } else if (op == IR::Opcode::A64SetCheckBit) {
+                check_bit_flag_only = ends_in_check_bit && (zf_after || cf_after) && next == block.end();
+            } else {
+                check_bit_flag_only = false;
+            }
+        }
         host_zf_is_check_bit = false;
+        host_cf_is_check_bit = false;
         // x86Sim: ... and a bit side exit of the IsZero right before it: ZF is the bit
         side_exit_zf_is_bit = inst->GetOpcode() == IR::Opcode::A64SideExitIfBit && !inst->GetArg(0).IsImmediate() &&
                               prev_inst && inst->GetArg(0).GetInst() == prev_inst &&
@@ -376,8 +407,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
 
         ctx.reg_alloc.EndOfAllocScope();
-        host_flags_hold_nzcv = flags_after;
+        ctx.reg_alloc.preserve_flags = false;
+        check_bit_flag_only = false;
+        host_flags_hold_nzcv = flags_after || (flags_before && keeps_flags);
         host_zf_is_check_bit = zf_after;
+        host_cf_is_check_bit = cf_after;
         prev_prev_inst = prev_inst;
         prev_inst = inst;
 
@@ -385,6 +419,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
             EmitVerboseDebuggingOutput(reg_alloc);
             host_flags_hold_nzcv = false;  // the dump's code changed the host flags
             host_zf_is_check_bit = false;
+            host_cf_is_check_bit = false;
         }
     }
 
@@ -394,12 +429,14 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         EmitAddCycles(block.CycleCount());
         host_flags_hold_nzcv = false;  // its sub changed the host flags
         host_zf_is_check_bit = false;
+        host_cf_is_check_bit = false;
     }
     block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
     EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
+    host_cf_is_check_bit = false;
     code.int3();
 
     for (auto& deferred_emit : ctx.deferred_emits) {
@@ -463,8 +500,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
 
     code.test(rax, rax);
     code.jz(nil_path, Near);
-    code.test(rax, rax);
-    code.js(tagged_path, Near);  // MSB set ⇒ tagged
+    code.js(tagged_path, Near);  // MSB set ⇒ tagged (the test's SF)
 
     // cls = *obj & isa_mask (TBI on the object pointer). Masks >32-bit need a register.
     code.mov(rdx, rax);
@@ -2332,6 +2368,10 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64SetCheckBit(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (check_bit_flag_only) {  // x86Sim: the CheckBit terminal right after branches on the host flag
+        ctx.reg_alloc.UseGpr(args[0]);  // already in a register: nothing emitted
+        return;
+    }
     const Xbyak::Reg8 to_store = ctx.reg_alloc.UseGpr(args[0]).cvt8();
     code.mov(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
 }
@@ -2377,6 +2417,7 @@ CodePtr A64EmitX64::EmitInterpStub(const void* fn) {
 void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target) {
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
+    host_cf_is_check_bit = false;
     EmitTerminal(IR::Term::LinkBlock{target}, ctx.Location().SetSingleStepping(false), false);
 }
 
@@ -2574,6 +2615,8 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     const auto addr = qword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)];
     if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
+    } else if (EmitContext::IsZeroExtended32(inst->GetArg(1)) && args[1].IsInGpr()) {
+        code.mov(addr, ctx.reg_alloc.UseGpr(args[1]));  // x86Sim: zero-extended already
     } else {
         // TODO: zext tracking, xmm variant
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(args[1]);
@@ -2778,8 +2821,19 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
     code.lfence();
 }
 
-void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext&, IR::Inst*) {
-    code.mfence();
+void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext& ctx, IR::Inst* inst) {
+    // x86Sim: a full inner/non-shareable barrier (DMB ISH / NSH, the one Apple's code uses) only has to order stores
+    // before later loads between CPUs: a locked RMW of the stack does that and costs about half an mfence (Linux's
+    // smp_mb). Outer-shareable and system barriers (OSH / SY, also for device and write-combining memory) keep mfence.
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const u8 crm = args[0].GetImmediateU8();
+    const u8 domain = crm >> 2;
+    if (domain == 1 || domain == 2) {
+        code.lock();
+        code.or_(code.dword[rsp], 0);
+    } else {
+        code.mfence();
+    }
 }
 
 void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, IR::Inst*) {
@@ -3080,12 +3134,15 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescr
     Xbyak::Label fail;
     if (host_zf_is_check_bit) {  // x86Sim Perf 22: ZF is the bit (0: fail)
         code.jnz(fail);
+    } else if (host_cf_is_check_bit) {  // x86Sim: CF is the bit (TestBit's bt)
+        code.jnc(fail);
     } else {
         code.cmp(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
         code.jz(fail);
     }
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
+    host_cf_is_check_bit = false;
     EmitTerminal(terminal.then_, initial_location, is_single_step);
     code.L(fail);
     EmitTerminal(terminal.else_, initial_location, is_single_step);
