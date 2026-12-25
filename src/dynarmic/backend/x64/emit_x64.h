@@ -296,9 +296,11 @@ protected:
     // x86Sim: one tagged vector instead of four std::vectors (96 B/value → 24 B).
     // With ~1M pending link targets that cut the robin_map bucket array ~224 MB → ~80 MB.
     struct PatchInformation {
-        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, REL32 = 4, JOINED = 5 };
+        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, REL32 = 4, JOINED = 5, FLAGS_PAGE = 6 };
         // x86Sim: REL32 (shared translations): the site is the 4-byte displacement of a jump or call. JOINED (an image's blocks):
-        // nothing to patch: the block at the site runs into the target without a jump, and its rarely run code starts at the stub
+        // nothing to patch: the block at the site runs into the target without a jump, and its rarely run code starts at the stub.
+        // FLAGS_PAGE (saved translations only, never a site): the block at the site looked at guest code in the page at target - 1
+        // to know that nothing reads a compare's flags (see A64EmitX64::flag_pages)
     };
     // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
     // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
