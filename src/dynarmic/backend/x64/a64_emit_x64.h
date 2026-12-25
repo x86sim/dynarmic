@@ -295,6 +295,10 @@ protected:
     bool FlagsUnreadInCall(u64 pc, bool& returned, int budget = 64, int depth = 6);
     bool flags_returned = false;
     std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
+    // x86Sim (#913): of the blocks that may be saved, the guest pages outside their first kCachedBlockReach bytes that their look-ahead
+    // read. A saved block keeps no guest length: invalidation finds it by its start, and by these pages (FLAGS_PAGE records).
+    tsl::robin_map<u64, std::vector<u64>> flag_pages;
+    std::optional<u64> StaticImageBlockStartingAt(u64 off);
 #define OPCODE(...)
 #define A32OPC(...)
 #define A64OPC(name, type, ...) void EmitA64##name(A64EmitContext& ctx, IR::Inst* inst);

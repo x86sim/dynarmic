@@ -200,6 +200,25 @@ std::vector<A64EmitX64::StaticGroup> A64EmitX64::BuildStaticGroups() const {
     return groups;
 }
 
+// The live block of the image whose code starts at off
+std::optional<u64> A64EmitX64::StaticImageBlockStartingAt(u64 off) {
+    if (!static_groups) {
+        own_groups = BuildStaticGroups();
+        static_groups = own_groups.data();
+    }
+    for (size_t g = 0; g < StaticGroupCount(); g++) {
+        if (off < static_groups[g].lo || off >= static_groups[g].hi) {
+            continue;
+        }
+        for (size_t i = g * kStaticGroup; i < std::min(static_image.n_blocks, (g + 1) * kStaticGroup); i++) {
+            if (static_image.blocks[i].off == off && !static_image.Dead(i)) {
+                return static_image.blocks[i].desc;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 // Perf 1d: see static_groups. Same answer as a scan of every block in order (the first live block containing off,
 // in the blocks' order), so groups are visited in order too.
 std::optional<u64> A64EmitX64::StaticImageBlockAt(u64 off) {
@@ -552,9 +571,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
     block_ranges.AddRange(range, descriptor);
+    std::vector<u64> far_pages;
     for (const auto& [lo, hi] : flag_lookahead) {
         if (lo < descriptor.PC() || hi > end_location.PC()) {
             block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(lo, hi - 1), descriptor);
+        }
+        if (lo < descriptor.PC() || hi > descriptor.PC() + kCachedBlockReach) {
+            for (u64 page = lo >> 12; page <= (hi - 1) >> 12; page++) {
+                far_pages.push_back(page << 12);
+            }
         }
     }
 
@@ -563,6 +588,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     if (!ctx.has_host_call && !ctx.IsSingleStep()) {
         block_descriptors.find(descriptor).value().persistable = 1;
         bd.persistable = 1;
+        if (far_pages.empty()) {
+            flag_pages.erase(block.Location().Value());
+        } else {
+            std::sort(far_pages.begin(), far_pages.end());
+            far_pages.erase(std::unique(far_pages.begin(), far_pages.end()), far_pages.end());
+            flag_pages[block.Location().Value()] = std::move(far_pages);
+        }
     } else if (joined) {
         RestoreFinalJump(*joined);  // this block won't be in the image, and the jump is in its code now
         InvalidateBasicBlocks({descriptor});
@@ -1011,6 +1043,13 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // ... and what they have in the pages for rarely run code
     std::vector<std::pair<u64, u64>> cold;  // offset, size
     std::vector<LinkPersist> links;
+    for (const auto& e : entries) {
+        if (const auto it = flag_pages.find(e.location_descriptor); it != flag_pages.end()) {
+            for (const u64 page : it->second) {
+                links.push_back({page | 1, static_cast<u32>(reinterpret_cast<u64>(e.entrypoint) - begin_u), PatchInformation::FLAGS_PAGE});
+            }
+        }
+    }
     const auto add_link = [&](u64 target, PatchInformation::Kind kind, CodePtr site, s32 stub) {
         const u64 sa = reinterpret_cast<u64>(site);
         if (sa < begin_u + base_off || sa + 4 > end_u || !in_persisted[sa - begin_u - base_off]) {
@@ -1024,6 +1063,12 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     patch_information.ForEach(add_link);
     for (size_t i = 0; static_image.active && i < static_image.n_links; i++) {  // Speed 7: those of the static image too
         const auto& l = static_image.links[i];
+        if (l.Kind() == PatchInformation::FLAGS_PAGE) {
+            if (l.site_off >= base_off && l.site_off < code_size && in_persisted[l.site_off - base_off]) {
+                links.push_back({l.target, l.site_off, l.kind_stub});
+            }
+            continue;
+        }
         add_link(l.target, l.Kind(), static_image.code_begin + l.site_off, l.Stub());
     }
 
@@ -1949,7 +1994,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         sl.reserve(links.size());
         for (const auto& l : links) {
             const StaticImage::Link link{l.target, l.site_off, l.kind_stub};
-            if ((link.Kind() == PatchInformation::REL32 || link.Kind() == PatchInformation::JOINED) && static_cast<u64>(l.site_off) + 4 <= hdr.code_size) {
+            if ((link.Kind() == PatchInformation::REL32 || link.Kind() == PatchInformation::JOINED || link.Kind() == PatchInformation::FLAGS_PAGE) && static_cast<u64>(l.site_off) + 4 <= hdr.code_size) {
                 sl.push_back(link);
             }
         }
@@ -2019,6 +2064,25 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     // Rebuild link sites (the slab holds every site in its unlinked form) and link callers to loaded blocks.
     if (!lazy) {
         patch_information.clear();
+    }
+    if (!lazy) {
+        std::unordered_map<u32, u64> at;  // entry offset -> descriptor, of the blocks with FLAGS_PAGE records
+        for (const auto& l : links) {
+            if ((l.kind_stub & 0xFF) == PatchInformation::FLAGS_PAGE) {
+                at.emplace(l.site_off, 0);
+            }
+        }
+        for (const auto& [desc_v, off, sz] : at.empty() ? decltype(entries){} : entries) {
+            if (const auto it = at.find(static_cast<u32>(off)); it != at.end()) {
+                it->second = desc_v;
+            }
+        }
+        for (const auto& l : at.empty() ? decltype(links){} : links) {
+            if ((l.kind_stub & 0xFF) == PatchInformation::FLAGS_PAGE && at[l.site_off]) {
+                const u64 page = l.target & ~u64(1);
+                block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(page, page + 0xFFF), IR::LocationDescriptor{at[l.site_off]});
+            }
+        }
     }
     for (const auto& l : (lazy ? decltype(links){} : links)) {
         const auto kind = static_cast<PatchInformation::Kind>(l.kind_stub & 0xFF);
@@ -2311,6 +2375,7 @@ void A64EmitX64::UnlinkAll() {
 
 void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
+    flag_pages.clear();
     block_ranges.ClearCache();
     ClearFastDispatchTable();
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {  // threads may be in the handler that fills it, as in Unpatch
@@ -2417,6 +2482,16 @@ bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
                  b != static_image.blocks + static_image.n_blocks && StaticImage::Pc(b->desc) <= hi; b++) {
                 if (!static_image.Dead(static_cast<size_t>(b - static_image.blocks))) {
                     locations.insert(IR::LocationDescriptor{b->desc});
+                }
+            }
+            // and those whose look-ahead read code here (FLAGS_PAGE records, among the links by target)
+            const auto by_target = [](const StaticImage::Link& l, u64 t) { return l.target < t; };
+            for (const auto* l = std::lower_bound(static_image.links, static_image.links + static_image.n_links, (first & ~u64(0xFFF)) | 1, by_target);
+                 l != static_image.links + static_image.n_links && l->target <= ((last & ~u64(0xFFF)) | 1); l++) {
+                if (l->Kind() == PatchInformation::FLAGS_PAGE) {
+                    if (const auto desc = StaticImageBlockStartingAt(l->site_off)) {
+                        locations.insert(IR::LocationDescriptor{*desc});
+                    }
                 }
             }
         }

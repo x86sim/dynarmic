@@ -8,7 +8,10 @@
 #include <array>
 #include <cstdio>
 #include <optional>
+#include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcl/stdint.hpp>
@@ -451,4 +454,51 @@ TEST_CASE("x86Sim: a block translated after much code without rarely run parts c
     const char* const path = "x86sim_codegen_cold.bin";
     CHECK(A64::Jit::SavePersistentCache(*phone.shared, path, uuid, 1, kCode, kCode + code.size() * 4) > 0);
     std::remove(path);
+}
+
+// From itsnahuel's x86sim/x86sim#913, with a process's own saved translations added: a block keeps "nobody reads these flags"
+// only as long as the code its look-ahead read stays.
+TEST_CASE("x86Sim: code that a block of the image looked at for its flags changes", "[a64][x86sim]") {
+    // caller: cmp x1, x2; b callee.   callee: cmp x5, x5, then changed to a nop; cset x0, eq; svc
+    static constexpr u32 kFar = 0x4000 / 4;
+    enum class From { Live, Image, Own };
+    const std::string file = "x86sim_codegen_image." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    const auto run = [&](From from, u32 caller, u32 callee) {
+        const auto program = [&](Phone& phone) {
+            phone.env.code.assign(2 * kFar, kSvc);
+            phone.env.code[caller] = 0xEB02003F;
+            phone.env.code[caller + 1] = 0x14000000 | ((callee - caller - 1) & 0x03FF'FFFF);
+            phone.env.code[callee] = kCmpX5X5;
+            phone.env.code[callee + 1] = 0x9A9F17E0;
+            phone.Start();
+        };
+        const u64 lo = kCode, hi = kCode + 2 * kFar * 4;
+        if (from != From::Live) {
+            Phone builder;
+            program(builder);
+            builder.jit->Pretranslate(kCode + caller * 4);
+            REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) != 0);
+        }
+        Phone phone;
+        program(phone);
+        if (from != From::Live) {
+            REQUIRE(A64::Jit::LoadPersistentCache(*phone.shared, file, uuid.data(), 1, lo, hi, from == From::Image) == 1);  // the caller; a block with a svc is not saved
+        }
+        std::remove(file.c_str());
+        phone.jit->SetRegister(1, 1);
+        phone.jit->SetRegister(2, 2);
+        phone.Run(kCode + caller * 4);
+        REQUIRE(phone.jit->GetRegister(0) == 1);  // x5 == x5
+        phone.env.code[callee] = 0xD503201F;
+        phone.jit->InvalidateCacheRange(kCode + callee * 4, 4);
+        phone.Run(kCode + caller * 4);
+        return phone.jit->GetRegister(0);  // x1 != x2: 0
+    };
+    for (const From from : {From::Live, From::Image, From::Own}) {
+        for (const auto& [caller, callee] : {std::pair<u32, u32>{0, 16}, {0, kFar}, {16, 0}}) {
+            CAPTURE(static_cast<int>(from), caller, callee);
+            CHECK(run(from, caller, callee) == 0);
+        }
+    }
 }
