@@ -620,7 +620,7 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
     conf.enable_cycle_counting = false;
     conf.wall_clock_cntpct = true;
     conf.link_import_stubs = true;
-    conf.pinned_regs = {31, 0, 8, 19, 1, 30, 20, 9, 29};
+    conf.pinned_regs = {31, 0, 8, 19, 1, 30, 20, 9, 10};
     conf.code_cache_size = kCodeMb << 20;
     A64::Jit::SetCodeCacheAddress(kCodeBase);
     A64::Jit::SetHostCallStubs(stubs, 1u << 20);
