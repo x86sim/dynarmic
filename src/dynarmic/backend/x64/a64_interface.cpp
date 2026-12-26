@@ -13,7 +13,10 @@
 #include <csetjmp>
 #include <ctime>
 #include <memory>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <mutex>
+#include <thread>
 
 #include <unistd.h>
 
@@ -147,6 +150,83 @@ struct Jit::SharedCode final {
     }
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
+
+    // x86Sim: background translation (UserConfig::start_background_translation): what the guest's threads ask for
+    struct Background {
+        // Of all below; taken after the shared mutex, if both. Recursive: the thread that forks holds both across the fork, and
+        // guest code runs on it until the lock is let go.
+        std::recursive_mutex mutex;
+        struct Request {
+            u64 location, code;  // code: CodeHash when it was asked for
+        };
+        std::vector<Request> wanted;
+        size_t refused = 0;  // before the thread was started
+        bool running = false, translating = false, stopped = false;
+        std::atomic<u32> asleep{0};  // (a futex, not a condition variable: that has a lock of its own, which a fork may copy held)
+        void Sleep() {
+            const timespec t{5, 0};
+            syscall(SYS_futex, &asleep, FUTEX_WAIT_PRIVATE, 1, &t, nullptr, 0);
+        }
+        void Wake() {
+            syscall(SYS_futex, &asleep, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+        }
+    } background;
+    static constexpr size_t kMaxWanted = 4096;
+
+    // The code from pc to the next branch. A thread asks for the translation of what it has just run. By the time it is made,
+    // other code or none may be there: a library was unloaded, memory freed and used for something else. Nobody says so (no
+    // instruction cache is invalidated when memory is unmapped), and a block made from that would wait for the next code to come
+    // to this address. So a block is only kept if its code is what the thread ran.
+    std::optional<u64> CodeHash(u64 pc) const {
+        u64 h = 0xCBF2'9CE4'8422'2325;
+        for (int i = 0; i < 256; i++, pc += 4) {
+            const auto word = conf.callbacks->MemoryReadCode(pc);
+            if (!word) {
+                return std::nullopt;
+            }
+            h = (h ^ *word) * 0x0000'0100'0000'01B3;
+            if ((*word & 0x1C00'0000) == 0x1400'0000) {
+                break;  // branches, exceptions, system
+            }
+        }
+        return h;
+    }
+
+    // Whether loc will be translated in the background.
+    bool RequestTranslation(IR::LocationDescriptor loc) {
+        const auto code = CodeHash(A64::LocationDescriptor{loc}.PC());
+        if (!code) {
+            return false;
+        }
+        bool wake = false;
+        {
+            std::unique_lock lock{background.mutex};
+            if (background.stopped || background.wanted.size() >= kMaxWanted) {
+                return false;
+            }
+            if (!background.running) {
+                if (background.refused < conf.background_translation_after) {
+                    background.refused++;
+                    return false;
+                }
+                background.running = true;
+                background.asleep = 0;
+                lock.unlock();
+                const bool started = conf.start_background_translation();
+                lock.lock();
+                if (!started) {
+                    background.stopped = true;
+                    return false;
+                }
+            }
+            background.wanted.push_back({loc.Value(), *code});
+            wake = background.asleep.exchange(0) != 0;
+        }
+        if (wake) {
+            background.Wake();
+        }
+        return true;
+    }
 };
 
 std::string Jit::BlockCountHistogram() {
@@ -208,14 +288,36 @@ void Jit::SetFastDispatchEntries(std::size_t n) {
 
 void Jit::LockShared(SharedCode& shared) {
     shared.mutex().lock();
+    shared.background.mutex.lock();
 }
 
 void Jit::UnlockShared(SharedCode& shared) {
+    shared.background.mutex.unlock();
     shared.mutex().unlock();
+}
+
+void Jit::ForgetBackgroundTranslation(SharedCode& shared) {
+    new (&shared.background) SharedCode::Background;  // (its threads, mutexes and memory are the parent's)
+}
+
+void Jit::StopBackgroundTranslation(SharedCode& shared) {
+    auto& b = shared.background;
+    std::unique_lock lock{b.mutex};
+    b.stopped = true;
+    b.wanted.clear();
+    if (b.asleep.exchange(0) != 0) {
+        b.Wake();
+    }
+    while (b.translating) {
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        lock.lock();
+    }
 }
 
 void Jit::ResetSharedLockInChild(SharedCode& shared) {
     new (&shared.mutex()) std::recursive_mutex();
+    ForgetBackgroundTranslation(shared);
 }
 
 std::string Jit::GetMemoryReport(SharedCode& shared) {
@@ -305,6 +407,55 @@ public:
         pretranslating = false;
         emitter.aot_successors = nullptr;
         return !shared || shared->stats.blocks != before;
+    }
+
+    // x86Sim: background translation (Jit::TranslateInBackground). The newest request first: what the guest runs right now.
+    bool in_background = false;
+    bool unreadable = false;
+    u64 wanted_code = 0;
+    bool IsWantedCode(IR::LocationDescriptor loc) {
+        conf.callbacks->BackgroundCodeReadsBegin();
+        return shared->CodeHash(A64::LocationDescriptor{loc}.PC()) == wanted_code;
+    }
+    void TranslateInBackground() {
+        auto& b = shared->background;
+        in_background = pretranslating = true;
+        std::unique_lock lock{b.mutex};
+        while (!b.stopped) {
+            // A guest that starts something asks every few microseconds: a short nap saves it most of the wake-ups.
+            for (int naps = 0; naps < 20 && b.wanted.empty() && !b.stopped; naps++) {
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                lock.lock();
+            }
+            if (b.wanted.empty() && !b.stopped) {
+                b.asleep = 1;
+                lock.unlock();
+                b.Sleep();
+                lock.lock();
+                if (b.asleep.exchange(0) != 0 && b.wanted.empty()) {
+                    break;  // (nobody woke it: five seconds, or a signal; the next request starts it again)
+                }
+                continue;
+            }
+            while (!b.wanted.empty()) {
+                const IR::LocationDescriptor loc{b.wanted.back().location};
+                wanted_code = b.wanted.back().code;
+                b.wanted.pop_back();
+                b.translating = true;
+                lock.unlock();
+                timespec t0, t1;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                if (!emitter.LookupEntrypoint(loc) && GetBlock(loc)) {
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    __atomic_fetch_add(&shared->stats.background_blocks, 1, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&shared->stats.background_ns, Ns(t1) - Ns(t0), __ATOMIC_RELAXED);
+                }
+                lock.lock();
+                b.translating = false;
+            }
+        }
+        b.running = false;
     }
 
     HaltReason Run() {
@@ -602,15 +753,23 @@ public:
             }
             it = interp_counts.insert({loc.Value(), 0}).first;
         }
-        if (it.value() >= conf.interpret_threshold) {
-            if (translating) {
-                interp_counts.erase(it);
+        const size_t runs = it.value();
+        if (runs >= conf.interpret_threshold) {
+            // x86Sim: background translation: it goes on here until the other thread has it
+            if (!conf.start_background_translation || runs >= conf.interpret_threshold + conf.background_translation_patience ||
+                (runs == conf.interpret_threshold && !shared->RequestTranslation(loc))) {
+                if (translating) {
+                    interp_counts.erase(it);
+                } else {
+                    it.value() = kTranslateNow;
+                }
+                return false;
             }
-            return false;
         }
         it.value()++;
         return true;
     }
+    static constexpr u32 kTranslateNow = 1u << 30;
     CodePtr InterpStub() {
         CodePtr stub = shared->interp_stub.load(std::memory_order_acquire);
         if (!stub) {
@@ -653,7 +812,7 @@ public:
             insns_run = insns_run + n;
             const IR::LocationDescriptor next = GetCurrentLocation();
             if (r == InterpStop::Unsupported) {
-                interp_counts[next.Value()] = static_cast<u32>(conf.interpret_threshold);
+                interp_counts[next.Value()] = kTranslateNow;
                 __atomic_fetch_add(&shared->stats.interp_unsupported, 1, __ATOMIC_RELAXED);
                 break;
             }
@@ -808,7 +967,17 @@ private:
             }
 
             // JIT Compile (unlocked when shared): MemoryReadCode must not need the shared mutex.
-            const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
+            if (in_background) {
+                unreadable = false;
+                if (!IsWantedCode(current_location)) {
+                    return nullptr;
+                }
+            }
+            const auto get_code = [this](u64 vaddr) {
+                const auto word = conf.callbacks->MemoryReadCode(vaddr);
+                unreadable |= !word;
+                return word;
+            };
             // x86Sim: hand-written objc_msgSend probe (no IR translate / no CallSVC).
             if (conf.inline_objc_msgsend != 0) {
                 const A64::LocationDescriptor want{current_location};
@@ -843,6 +1012,9 @@ private:
             topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;
             topts.side_exit_stop_pc = conf.inline_objc_msgsend;
             IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, topts);
+            if (in_background && unreadable) {
+                return nullptr;  // its own thread translates it, if it still gets there
+            }
             Optimization::PolyfillPass(ir_block, polyfill_options);
             Optimization::A64CallbackConfigPass(ir_block, conf);
             Optimization::NamingPass(ir_block);
@@ -886,6 +1058,9 @@ private:
                 }
                 if (auto block = emitter.GetBasicBlock(current_location))
                     return block->entrypoint;
+                if (in_background && !IsWantedCode(current_location)) {
+                    return nullptr;  // (it also reads the code again: the emitter looks ahead for reads of the flags)
+                }
             }
 
             constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
@@ -1081,6 +1256,10 @@ Jit::~Jit() = default;
 
 void Jit::Pretranslate(std::uint64_t location_descriptor) {
     impl->Pretranslate(location_descriptor);
+}
+
+void Jit::TranslateInBackground() {
+    impl->TranslateInBackground();
 }
 
 bool Jit::PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors) {
