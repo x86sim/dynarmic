@@ -673,8 +673,8 @@ public:
     [[noreturn]] void LeaveInterpreter() {
         siglongjmp(*interp_leave, 1);
     }
-    CodePtr GetCurrentBlock() {
-        return GetBlock(GetCurrentLocation());
+    CodePtr GetCurrentBlock(bool from_dispatcher = false) {
+        return GetBlock(GetCurrentLocation(), from_dispatcher);
     }
 
 private:
@@ -687,7 +687,9 @@ private:
         return GetBlock(A64::LocationDescriptor{GetCurrentLocation()}.SetSingleStepping(true));
     }
 
-    CodePtr GetBlock(IR::LocationDescriptor current_location) {
+    // from_dispatcher: translated code asks, which has just missed in the dispatch tables. The answer goes (back) into them then:
+    // l0 kept it out of them for good when another block had taken its place there, or when the mutex was held at its first use.
+    CodePtr GetBlock(IR::LocationDescriptor current_location, bool from_dispatcher = false) {
         // Shared mode: hold the mutex only for map lookup and Emit. IR Translate/opts run unlocked so
         // other threads can still LookupBlock/Emit. A concurrent Invalidate bumps invalidate_gen; if it
         // changed while we translated, discard the IR and retry (the map may already have a fresh block).
@@ -712,7 +714,7 @@ private:
                 l0_gen = gen;
             }
             l0e = &L0Slot(current_location.Value());
-            if (l0e->desc == current_location.Value()) {
+            if (l0e->desc == current_location.Value() && !from_dispatcher) {
                 if (count) {
                     Count(shared->stats.l0_hits);
                 }
@@ -1066,7 +1068,7 @@ CodePtr Jit::SharedCode::LookupBlockThunk(void*) {
         RecordThunkPc(Jit::Impl::t_running->CurrentPC());
         RecordThunkPc(reinterpret_cast<u64>(__builtin_return_address(0)), g_thunk_ra);
     }
-    return Jit::Impl::t_running->GetCurrentBlock();
+    return Jit::Impl::t_running->GetCurrentBlock(true);
 }
 
 Jit::Jit(UserConfig conf)
