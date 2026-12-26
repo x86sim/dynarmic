@@ -8,7 +8,7 @@
  *   dynarmic_x86sim_diff gen SEED COUNT FILE         write COUNT random cases (FOCUS=SUBS_imm,CSEL,...: mostly these)
  *   dynarmic_x86sim_diff run FILE [options]          one "case hash" line per case
  *     --interp N     interpret a block its first N runs (UserConfig::interpret_threshold; default 0: JIT only)
- *     --pin LIST     pinned guest registers (default 32,0,8 as libarm64jit; "none": no pinning)
+ *     --pin LIST     pinned guest registers (default 32,0,8; "none": no pinning)
  *     --disasm       print the host code of each case's blocks
  *     --shared       shared translations (as libarm64jit; default: a thread's own)
  *     --image        translate every block ahead, in the order and layout of the AOT image builder (with --shared)
@@ -305,7 +305,7 @@ int Run(const char* path, int argc, char** argv) {
     bool disasm = false;
     bool checked = false;
     bool shared = false, image = false;
-    std::array<s8, 4> pin{32, 0, 8, -1};
+    A64::PinnedRegisters pin{32, 0, 8};
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--interp") {
@@ -325,12 +325,11 @@ int Run(const char* path, int argc, char** argv) {
         } else if (a == "--dump") {
             dump = true;
         } else if (a == "--pin") {
-            pin = {-1, -1, -1, -1};
+            pin = {};
             const std::string l = argv[++i];
             if (l != "none") {
-                size_t j = 0;
-                for (const char* q = l.c_str(); *q && j < 4;) {
-                    pin[j++] = s8(std::atoi(q));
+                for (const char* q = l.c_str(); *q;) {
+                    pin.Add(std::atoi(q));
                     while (*q && *q != ',') q++;
                     if (*q == ',') q++;
                 }
@@ -621,7 +620,7 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
     conf.enable_cycle_counting = false;
     conf.wall_clock_cntpct = true;
     conf.link_import_stubs = true;
-    conf.pinned_regs = {31, 0, 8, 19};
+    conf.pinned_regs = {31, 0, 8, 19, 1, 30, 20, 9, 29};
     conf.code_cache_size = kCodeMb << 20;
     A64::Jit::SetCodeCacheAddress(kCodeBase);
     A64::Jit::SetHostCallStubs(stubs, 1u << 20);

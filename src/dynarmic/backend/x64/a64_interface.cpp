@@ -60,25 +60,30 @@ static void LiveBin(u64 pc, size_t insns, size_t bytes) {
 
 using namespace Backend::X64;
 
+// x86Sim Perf 14: pinned guest registers to and from the JitState; from: the first of them (PinnedRegisters::kCalleeSaved: those that a
+// call into C++ does not keep)
+static void EmitPinned(BlockOfCode& code, const A64::PinnedRegisters& pinned, bool store, size_t from = 0) {
+    pinned.ForEach([&](int guest, int host) {
+        const Xbyak::Reg64 h{host};
+        if (guest == 32) {
+            const auto at = code.dword[code.r15 + JSO(cpsr_nzcv)];
+            store ? code.mov(at, h.cvt32()) : code.mov(h.cvt32(), at);
+        } else {
+            const auto at = code.qword[code.r15 + (guest == 31 ? JSO(sp) : JSO(reg) + 8 * guest)];
+            store ? code.mov(at, h) : code.mov(h, at);
+        }
+    }, from);
+}
+
 static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*LookupBlock)(void* lookup_block_arg), void* arg, const A64::UserConfig& conf) {
     return RunCodeCallbacks{
         std::make_unique<ArgCallback>(LookupBlock, reinterpret_cast<u64>(arg)),
         std::make_unique<ArgCallback>(Devirtualize<&A64::UserCallbacks::AddTicks>(cb)),
         std::make_unique<ArgCallback>(Devirtualize<&A64::UserCallbacks::GetTicksRemaining>(cb)),
         conf.enable_cycle_counting,
-        [conf](BlockOfCode& code) {  // x86Sim Perf 14: pinned guest registers back to the JitState
-            for (size_t i = 0; i < 4; i++) {
-                if (const int g = conf.pinned_regs[i]; g >= 0) {
-                    const Xbyak::Reg64 h = i == 0 ? code.r12 : i == 1 ? code.r13 : i == 2 ? code.r14 : code.rbp;
-                    if (g == 32) {
-                        code.mov(code.dword[code.r15 + JSO(cpsr_nzcv)], h.cvt32());
-                    } else {
-                        code.mov(code.qword[code.r15 + (g == 31 ? JSO(sp) : JSO(reg) + 8 * g)], h);
-                    }
-                }
-            }
-        },
+        [conf](BlockOfCode& code) { EmitPinned(code, conf.pinned_regs, true); },
         conf.shared_translations,
+        [conf](BlockOfCode& code, bool store) { EmitPinned(code, conf.pinned_regs, store, A64::PinnedRegisters::kCalleeSaved); },
     };
 }
 
@@ -90,16 +95,7 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
         if (conf.fastmem_pointer) {
             code.mov(code.r13, *conf.fastmem_pointer);
         }
-        for (size_t i = 0; i < 4; i++) {  // x86Sim Perf 14: pinned guest registers from the JitState
-            if (const int g = conf.pinned_regs[i]; g >= 0) {
-                const Xbyak::Reg64 h = i == 0 ? code.r12 : i == 1 ? code.r13 : i == 2 ? code.r14 : code.rbp;
-                if (g == 32) {
-                    code.mov(h.cvt32(), code.dword[code.r15 + JSO(cpsr_nzcv)]);
-                } else {
-                    code.mov(h, code.qword[code.r15 + (g == 31 ? JSO(sp) : JSO(reg) + 8 * g)]);
-                }
-            }
-        }
+        EmitPinned(code, conf.pinned_regs, false);
     };
 }
 
@@ -286,9 +282,12 @@ public:
                 jit_state.excl_value_ptr = jit_state.own_excl_value;
             }
         }
+        emitter.AddThread(jit_state);
     }
 
-    ~Impl() = default;
+    ~Impl() {
+        emitter.RemoveThread(jit_state);
+    }
 
     // x86Sim: pretranslation (the AOT builders) always translates: with the cold-code interpreter
     // (interpret_threshold) every block a builder asks for is new, so GetBlock handed out the interpreter stub and
@@ -473,30 +472,20 @@ public:
         return A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC();
     }
 
-    void LoadPinnedFromHost(const u64 host[4]) {
-        for (size_t i = 0; i < 4; i++) {
-            const int g = conf.pinned_regs[i];
-            if (g == 32) {
-                jit_state.cpsr_nzcv = static_cast<u32>(host[i]);
-            } else if (g == 31) {
-                jit_state.sp = host[i];
-            } else if (g >= 0) {
-                jit_state.reg[g] = host[i];
+    void LoadPinnedFromHost(const std::array<u64, 16>& host) {
+        conf.pinned_regs.ForEach([&](int guest, int h) {
+            if (guest == 32) {
+                jit_state.cpsr_nzcv = static_cast<u32>(host[h]);
+            } else {
+                (guest == 31 ? jit_state.sp : jit_state.reg[guest]) = host[h];
             }
-        }
+        });
     }
 
-    void StorePinnedToHost(u64 host[4]) const {
-        for (size_t i = 0; i < 4; i++) {
-            const int g = conf.pinned_regs[i];
-            if (g == 32) {
-                host[i] = (host[i] & ~u64(0xFFFFFFFF)) | jit_state.cpsr_nzcv;
-            } else if (g == 31) {
-                host[i] = jit_state.sp;
-            } else if (g >= 0) {
-                host[i] = jit_state.reg[g];
-            }
-        }
+    void StorePinnedToHost(std::array<u64, 16>& host) const {
+        conf.pinned_regs.ForEach([&](int guest, int h) {
+            host[h] = guest == 32 ? jit_state.cpsr_nzcv : guest == 31 ? jit_state.sp : jit_state.reg[guest];
+        });
     }
 
     const void* ForceReturnAddress() const {
@@ -1194,11 +1183,11 @@ std::optional<std::uint64_t> Jit::GuestBlockAtHostAddress(std::uint64_t rip) {
     return impl->GuestBlockAtHostAddress(rip);
 }
 
-void Jit::LoadPinnedFromHost(const std::uint64_t host[4]) {
+void Jit::LoadPinnedFromHost(const std::array<std::uint64_t, 16>& host) {
     impl->LoadPinnedFromHost(host);
 }
 
-void Jit::StorePinnedToHost(std::uint64_t host[4]) const {
+void Jit::StorePinnedToHost(std::array<std::uint64_t, 16>& host) const {
     impl->StorePinnedToHost(host);
 }
 

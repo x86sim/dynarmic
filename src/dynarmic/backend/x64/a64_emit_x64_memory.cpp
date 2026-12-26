@@ -265,10 +265,17 @@ void A64EmitX64::GenFastmemFallbacks() {
             return;
         }
         const u8* const start = code.getCurr();
+        // The guest registers that are pinned are stored for the callback and loaded after it, which may have changed them
+        std::vector<HostLoc> regs;
+        std::copy_if(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end(), std::back_inserter(regs), [&](HostLoc loc) {
+            return loc != except && !(HostLocIsGPR(loc) && IsPinnedHost(static_cast<int>(loc)));
+        });
         if (save) {
-            except ? ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PushCallerSaveRegistersAndAdjustStack(code);
+            ABI_PushRegistersAndAdjustStack(code, regs);
+            EmitPinnedStore();
         } else {
-            except ? ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PopCallerSaveRegistersAndAdjustStack(code);
+            ABI_PopRegistersAndAdjustStack(code, regs);
+            EmitPinnedLoad(kPinnedAll, except);
         }
         bytes.assign(start, code.getCurr());
     };
@@ -313,9 +320,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (ordered) {
                     code.mfence();
                 }
-                EmitPinnedStore();
                 code.call(memory_read_128);
-                EmitPinnedLoad();
                 if (value_idx != 1) {
                     code.movaps(Xbyak::Xmm{value_idx}, xmm1);
                 }
@@ -332,9 +337,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (value_idx != 1) {
                     code.movaps(xmm1, Xbyak::Xmm{value_idx});
                 }
-                EmitPinnedStore();
                 code.call(memory_write_128);
-                EmitPinnedLoad();
                 if (ordered) {
                     code.mfence();
                 }
@@ -359,9 +362,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                 }
-                EmitPinnedStore();
                 code.call(memory_exclusive_write_128);
-                EmitPinnedLoad();
                 restore_except(HostLoc::RAX);
                 code.ret();
                 PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
@@ -380,9 +381,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                     if (ordered) {
                         code.mfence();
                     }
-                    EmitPinnedStore();
                     callback.EmitCall(code);
-                    EmitPinnedLoad();
                     if (value_idx != code.ABI_RETURN.getIdx()) {
                         code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
                     }
@@ -414,9 +413,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                         }
                     }
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
-                    EmitPinnedStore();
                     callback.EmitCall(code);
-                    EmitPinnedLoad();
                     if (ordered) {
                         code.mfence();
                     }
@@ -449,9 +446,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
                     code.mov(code.ABI_PARAM4, rax);
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
-                    EmitPinnedStore();
                     callback.EmitCall(code);
-                    EmitPinnedLoad();
                     restore_except(HostLoc::RAX);
                     code.ret();
                     if (PerfMapEnabled()) {

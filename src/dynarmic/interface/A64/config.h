@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <initializer_list>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -159,6 +160,40 @@ struct PAuthAddressLayout {
     std::uint8_t virtual_address_bits;
     bool instruction_top_byte_ignored;
     bool data_top_byte_ignored;
+};
+
+/// x86Sim Perf 14: guest registers kept in host registers across blocks: 0 to 30 are Xn, 31 is SP, 32 is NZCV. The one place that
+/// says which host register holds which: a list of guest registers takes `hosts` in their order.
+/// They are stored to / loaded from the JitState around everything that reads guest registers from C++ (svc, exceptions, the
+/// interpreter, memory fallbacks, every exit to the dispatcher's caller) and loaded on RunCode entry.
+class PinnedRegisters {
+public:
+    /// x86-64 register numbers. C++ keeps the first kCalleeSaved; translated code saves the others around its calls into C++.
+    static constexpr std::array<std::uint8_t, 9> hosts{12, 13, 14, 5, 8, 9, 10, 11, 7};
+    static constexpr std::size_t kCalleeSaved = 4;
+
+    constexpr PinnedRegisters(std::initializer_list<int> list = {}) {
+        for (const int guest : list) {
+            Add(guest);
+        }
+    }
+    constexpr void Add(int guest) {
+        if (guest >= 0 && guest <= 32 && count < hosts.size()) {
+            guests[count++] = static_cast<std::uint8_t>(guest);
+        }
+    }
+    constexpr std::size_t size() const { return count; }
+    /// f(guest register, host register), of those in [from, to)
+    template<typename F>
+    constexpr void ForEach(F&& f, std::size_t from = 0, std::size_t to = hosts.size()) const {
+        for (std::size_t i = from; i < count && i < to; i++) {
+            f(static_cast<int>(guests[i]), static_cast<int>(hosts[i]));
+        }
+    }
+
+private:
+    std::array<std::uint8_t, hosts.size()> guests{};
+    std::size_t count = 0;
 };
 
 struct UserConfig {
@@ -357,11 +392,8 @@ struct UserConfig {
     /// The embedder guarantees the code there is the same in every process (the libsystem stub dylibs).
     std::uint64_t persist_svc_lo = 0, persist_svc_hi = 0;
 
-    /// x86Sim Perf 14: guest registers kept in host r12, r13, r14, rbp across blocks (0-30: Xn, 31: SP, 32: NZCV;
-    /// -1: none).
-    /// Stored to / loaded from the JitState around everything that reads guest registers from C++ (svc, exceptions,
-    /// the interpreter, memory fallbacks, every exit to the dispatcher's caller) and loaded on RunCode entry.
-    std::array<std::int8_t, 4> pinned_regs{-1, -1, -1, -1};
+    /// More than PinnedRegisters::kCalleeSaved only with fastmem_unchecked and shared_translations.
+    PinnedRegisters pinned_regs;
 
     /// x86Sim: indirect calls, and returns of functions that restore a frame, leave NZCV undefined (the procedure call
     /// standard), so a compare before one need not store it. With shared_translations.

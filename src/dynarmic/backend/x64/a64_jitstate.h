@@ -29,7 +29,25 @@ struct A64JitState {
     // (x16-x30 and sp took a 4-byte displacement each); every r15-relative offset is JSO(field).
     static constexpr std::ptrdiff_t kR15Bias = 128;
 
-    A64JitState() { ResetRSB(); }
+    A64JitState() {
+        ResetRSB();
+        for (size_t i = 0; i < kDispatchEntries; i++) {
+            dispatch[i] = {NoDispatch(i), nullptr};
+        }
+    }
+
+    // x86Sim shared translations: where this thread's indirect branches and unlinked links went last: guest PC and its code, for
+    // code that runs with an FPCR of 0. The index is the PC / 4. Translated code compares the PC and jumps; the shared handler
+    // fills an entry (A64EmitX64::GenTerminalHandlers), and whoever invalidates a block takes it out of every thread's table
+    // (Unpatch).
+    struct Dispatch {
+        u64 pc;
+        const void* code;
+    };
+    static constexpr size_t kDispatchEntries = 1024;
+    static constexpr size_t DispatchIndex(u64 pc) { return (pc >> 2) & (kDispatchEntries - 1); }
+    /// No guest PC that belongs to entry i
+    static constexpr u64 NoDispatch(size_t i) { return i == 0 ? 4 : 0; }
 
     std::array<u64, 31> reg{};
     u64 sp = 0;
@@ -106,6 +124,8 @@ struct A64JitState {
         std::array<std::array<u64, 2>, SpillCount> slot;
         bool check_bit;
     } spill{};
+
+    alignas(16) std::array<Dispatch, kDispatchEntries> dispatch;
 };
 
 #ifdef _MSC_VER

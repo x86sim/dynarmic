@@ -112,7 +112,12 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<HostLoc> pinned = {});
+    /// x86Sim: a host register that holds a guest register, and that one's offset from r15
+    struct Pinned {
+        HostLoc loc;
+        s32 offset;
+    };
+    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<Pinned> pinned = {});
 
     /// without: an argument that is not defined, as the instruction computes it itself (EmitContext::computed_at_use)
     ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
@@ -185,7 +190,10 @@ private:
 
     std::vector<HostLoc> gpr_order;
     std::vector<HostLoc> xmm_order;
-    std::vector<HostLoc> pinned;
+    std::vector<Pinned> pinned;
+    // x86Sim: HostCall: the pinned registers that C++ does not keep, in the JitState until the end of the instruction, and what
+    // values they held: these stay theirs
+    std::vector<std::pair<Pinned, HostLocInfo>> stored_pinned;
     bool IsPinned(HostLoc loc) const;
     bool TakeResultHint(std::span<const HostLoc> desired_locations);
     bool in_host_call = false;

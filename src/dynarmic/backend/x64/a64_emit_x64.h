@@ -125,6 +125,9 @@ public:
 
     // x86Sim: with shared_translations, guards the block map, patch/fastmem info and emission.
     std::recursive_mutex shared_mutex;
+    /// The threads that run this code, for their dispatch tables
+    void AddThread(A64JitState& state);
+    void RemoveThread(A64JitState& state);
 
     struct PersistEntry {
         u64 location_descriptor;
@@ -142,7 +145,7 @@ public:
         ForceReturn = 2,
         TermFastDispatch = 3,   // terminal_handler_fast_dispatch_hint
         TermPopRSB = 4,
-        FastDispatchTable = 5,  // fast_dispatch_table.near
+        // 5 was the small dispatch table that all threads shared: unused, the file format of images keeps its slot
         ObjcHitCounter = 6,
         ObjcMissCounter = 7,
         CallbackThis = 8,       // conf.callbacks
@@ -156,11 +159,11 @@ public:
 
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
-    // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
-    void EmitNearDispatchProbe(Xbyak::Label& miss);
+    // x86Sim: the entry of the thread's table for the guest PC in rax (A64JitState::dispatch), or on to miss
+    Xbyak::Address EmitDispatchProbe(Xbyak::Label& miss);
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
     bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
-    bool NearDispatch(IR::LocationDescriptor location) const;
+    bool InlineDispatch(IR::LocationDescriptor location) const;
 
 protected:
     const A64::UserConfig conf;
@@ -180,42 +183,38 @@ protected:
     static size_t NextFastDispatchEntries();
     // x86Sim: mapped right after the code cache (a fixed address relative to it, so code that embeds the table's
     // address is identical in processes with the same code cache address: shared AOT image). 16-byte atomic entries.
-    // Before it a small table that the code of indirect jumps reads itself (EmitNearDispatchProbe): what cost most in an
-    // indirect call was not its instructions but the entry of the large table, a cache miss. Entries: the guest PC / 4
-    // (PCs below 16 GB: the dyld cache and what is placed around it) and, in the upper half, how far the code is below
-    // the table; that half 0: empty. The index is PC / 16: functions next to each other share a cache line.
-    static constexpr size_t kNearEntries = 16384;
     struct FastDispatchStorage {
         explicit FastDispatchStorage(BlockOfCode& code);
         ~FastDispatchStorage();
-        FastDispatchEntry* data() const { return reinterpret_cast<FastDispatchEntry*>(near + kNearEntries); }
-        size_t Bytes() const { return kNearEntries * sizeof(u64) + size * sizeof(FastDispatchEntry); }
+        size_t Bytes() const { return size * sizeof(FastDispatchEntry); }
         size_t size;
-        u64* near;
+        FastDispatchEntry* data;
         bool mapped;  // by itself, not with the code
     } fast_dispatch_table{code};
-    // An empty entry, a new one each time (GenTerminalHandlers): below 4 GB / 4, where no guest code is. Under the lock
-    u64 NextNearEmpty() { return near_empty = (near_empty + 1) & 0x3FFF'FFFF; }
-    u32 near_empty = 0;
     void ClearFastDispatchTable();
-    // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in r12/r13/r14
+    std::vector<A64JitState*> threads;  // under shared_mutex
+    // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs)
     static size_t GuestRegOffset(int guest) {
         return guest == 32 ? JSO(cpsr_nzcv) : guest == 31 ? JSO(sp) : JSO(reg) + sizeof(u64) * static_cast<size_t>(guest);
     }
     std::optional<Xbyak::Reg64> PinnedHost(int guest) const {
-        static const Xbyak::Reg64 hosts[4] = {Xbyak::util::r12, Xbyak::util::r13, Xbyak::util::r14, Xbyak::util::rbp};
-        for (size_t i = 0; i < 4; i++) {
-            if (conf.pinned_regs[i] == guest) {
-                return hosts[i];
+        std::optional<Xbyak::Reg64> host;
+        conf.pinned_regs.ForEach([&](int g, int h) {
+            if (g == guest) {
+                host = Xbyak::Reg64{h};
             }
-        }
-        return std::nullopt;
+        });
+        return host;
     }
     bool IsPinnedHost(int host) const {
-        return std::any_of(conf.pinned_regs.begin(), conf.pinned_regs.end(), [&](int guest) { return guest >= 0 && PinnedHost(guest)->getIdx() == host; });
+        bool pinned = false;
+        conf.pinned_regs.ForEach([&](int, int h) { pinned |= h == host; });
+        return pinned;
     }
-    void EmitPinnedStore();
-    void EmitPinnedLoad();
+    // the pinned guest registers to / from the JitState: all, or those that a call into C++ keeps or does not keep
+    static constexpr std::pair<size_t, size_t> kPinnedAll{0, 99}, kPinnedKept{0, A64::PinnedRegisters::kCalleeSaved}, kPinnedNotKept{A64::PinnedRegisters::kCalleeSaved, 99};
+    void EmitPinnedStore(std::pair<size_t, size_t> which = kPinnedAll);
+    void EmitPinnedLoad(std::pair<size_t, size_t> which = kPinnedAll, std::optional<HostLoc> except = {});
     void LoadGuestX(const Xbyak::Reg64& dst, int guest);
     void StoreGuestX(int guest, const Xbyak::Reg64& src);
     FastDispatchEntry* FastDispatchSlot(u64 location_descriptor) const;
