@@ -2740,6 +2740,9 @@ void A64EmitX64::GenTerminalHandlers() {
             // The entry goes to the thread's own table too. Another thread may be invalidating the block: it clears this table's
             // entry first, then the thread's if it is for this PC (Unpatch). So the thread says first which PC it is about to
             // enter (its complement, which no branch goes to), then looks here, and it stays only if nobody took it out since.
+            // No guest code runs on this thread between the mark and the store, nor between a probe's compare and its jump: an
+            // embedder takes signals, suspensions and debugger stops when Run() returns (libarm64jit signals.cpp, ikernel's
+            // idroid_signal_entry), and a guest fault handler runs nested only from a guest access, which neither makes.
             Xbyak::Label shared_miss, other_fpcr, found;
             code.mov(r8, rbx);
             code.not_(r8);
