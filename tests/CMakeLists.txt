@@ -75,6 +75,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
         add_test(NAME dynarmic_shared_profile COMMAND dynarmic_tests "[shared-profile]")
         set_tests_properties(dynarmic_shared_profile PROPERTIES ENVIRONMENT "X86SIM_A64_PROFILE=1")
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/drop_live.cpp)
+        target_architecture_specific_sources(dynarmic_tests "x86_64" A64/background.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/x86sim_codegen.cpp)
     endif()
 

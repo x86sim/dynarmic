@@ -23,6 +23,10 @@ class Jit final {
 public:
     explicit Jit(UserConfig conf);
 
+    /// x86Sim: translates what the threads of the shared code ask for (UserConfig::start_background_translation), on this
+    /// thread. Returns when nobody has asked for anything for a few seconds.
+    void TranslateInBackground();
+
     /// x86Sim: one translation cache (code, block map, fast dispatch table) shared by several Jits, e.g. one per
     /// host thread of a process. conf.shared_translations must be set; conf.callbacks must be thread-agnostic.
     struct SharedCode;
@@ -40,6 +44,8 @@ public:
         std::uint64_t fastmem_faults = 0, checked_retranslations = 0;
         /// x86Sim: interpreted (UserConfig::interpret_threshold): blocks run, guest instructions run, PCs sent to translation
         std::uint64_t interp_blocks = 0, interp_insns = 0, interp_unsupported = 0;
+        /// x86Sim: translated in the background (UserConfig::start_background_translation): blocks, and the time they took
+        std::uint64_t background_blocks = 0, background_ns = 0;
         /// x86Sim (X86SIM_A64_PROFILE only): of translate_ns, the translating threads' CPU time, and the time spent
         /// waiting for the shared lock before emitting (translate_ns is wall time: a thread preempted while
         /// translating counts too)
@@ -56,6 +62,10 @@ public:
     /// x86Sim: the translation lock held across a fork() (libarm64jit's malloc fork hooks): a child forked while
     /// another thread translated would wait for it forever.
     static void LockShared(SharedCode& shared);
+    /// x86Sim: in the child, after UnlockShared: the thread that translates in the background is not there.
+    static void ForgetBackgroundTranslation(SharedCode& shared);
+    /// x86Sim: before the process ends (static objects go): no background translation runs any more, nor starts.
+    static void StopBackgroundTranslation(SharedCode& shared);
     static void UnlockShared(SharedCode& shared);
     /// x86sim-retail: in a child forked with the translation lock held (LockShared in a pthread_atfork prepare
     /// handler): the lock as new. Unlocking it there fails (a recursive mutex checks its owner, whose thread id the

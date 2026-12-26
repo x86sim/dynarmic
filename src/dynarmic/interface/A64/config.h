@@ -152,6 +152,12 @@ struct UserCallbacks {
     virtual std::uint64_t GetTicksRemaining() = 0;
     // Get value in the emulated counter-timer physical count register.
     virtual std::uint64_t GetCNTPCT() = 0;
+
+    /// x86Sim: a background translation (UserConfig::start_background_translation) reads guest code from here on, on the
+    /// thread of the translation. The guest may change or unmap that code meanwhile: MemoryReadCode must not fault then,
+    /// and must not answer from anything read before this call.
+    virtual void BackgroundCodeReadsBegin() {}
+    // (Stored translations call these functions by their place in the vtable: new ones go here, at the end.)
 };
 
 /// EL0 address layout for PAuth pointer stripping. Both address ranges use
@@ -383,6 +389,16 @@ struct UserConfig {
     /// x86Sim: tiered translation: a block runs in the interpreter (backend/x64/a64_interp.h) its first this many
     /// times and is translated after that (0: always translated)
     std::size_t interpret_threshold = 0;
+
+    /// x86Sim: background translation, with shared_translations and interpret_threshold: a block that has run that many times
+    /// is translated by another thread and stays in the interpreter until it is ready. This starts that thread, which calls
+    /// Jit::TranslateInBackground on a Jit of its own over the same shared code; false: it can't, translate as before. Called
+    /// once a process has translated background_translation_after blocks itself, and again when it translates after the
+    /// thread ended.
+    bool (*start_background_translation)() = nullptr;
+    std::size_t background_translation_after = 64;
+    /// How often a block runs in the interpreter while it waits. After that its own thread translates it.
+    std::size_t background_translation_patience = 64;
 
     /// x86Sim: import stubs link directly to their GOT slot's current target, guarded (A64StubLinkPass).
     bool link_import_stubs = false;
