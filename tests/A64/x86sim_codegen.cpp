@@ -96,7 +96,7 @@ struct Phone {
         conf.recompile_on_exclusive_fastmem_failure = false;
         conf.enable_cycle_counting = false;
         conf.shared_translations = true;
-        conf.pinned_regs = {31, 0, 8, 19};
+        conf.pinned_regs = {31, 0, 8, 19, 1, 30, 20, 9, 10};
         shared = A64::Jit::MakeSharedCode(conf);
         jit.emplace(conf, shared);
         env.jit = &*jit;

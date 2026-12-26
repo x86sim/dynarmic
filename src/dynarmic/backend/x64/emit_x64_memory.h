@@ -411,6 +411,25 @@ void EmitExclusiveSlotPointer(BlockOfCode& code, const UserConfig& conf, Xbyak::
     }
 }
 
+// x86Sim: the thread's reservation is its own and in its A64JitState: exclusives need no register for it
+template<typename EmitContext>
+bool OwnReservation(const EmitContext& ctx) {
+    if constexpr (requires { ctx.checked_memory; }) {
+        return SharedTranslations(ctx.conf) && ctx.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && !ctx.checked_memory;
+    } else {
+        return false;
+    }
+}
+
+template<typename UserConfig>
+Xbyak::RegExp EmitExclusiveSlot(BlockOfCode& code, const UserConfig& conf, std::optional<Xbyak::Reg64> tmp, bool value) {
+    if (!tmp) {
+        return r15 + (value ? JSO(own_excl_value) : JSO(own_excl_address));
+    }
+    EmitExclusiveSlotPointer(code, conf, *tmp, value);
+    return *tmp;
+}
+
 template<typename UserConfig>
 void EmitExclusiveTestAndClear(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 vaddr, Xbyak::Reg64 pointer, Xbyak::Reg64 tmp) {
     if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {

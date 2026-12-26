@@ -25,6 +25,7 @@ struct JitStateInfo {
             , offsetof_halt_reason(offsetof(JitStateType, halt_reason) - bias) {
         if constexpr (requires { &JitStateType::spill; }) {
             offsetof_spill = offsetof(JitStateType, spill) - bias;
+            offsetof_reg = offsetof(JitStateType, reg) - bias;
             offsetof_call_stack_base = offsetof(JitStateType, call_stack_base) - bias;
             offsetof_call_stack_limit = offsetof(JitStateType, call_stack_limit) - bias;
         }
@@ -42,6 +43,7 @@ struct JitStateInfo {
     const size_t offsetof_fpsr_qc;
     const size_t offsetof_halt_reason;
     size_t offsetof_spill = 0;
+    size_t offsetof_reg = 0;
     size_t offsetof_call_stack_base = 0;
     size_t offsetof_call_stack_limit = 0;
 };

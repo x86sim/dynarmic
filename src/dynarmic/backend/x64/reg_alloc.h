@@ -112,7 +112,12 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<HostLoc> pinned = {});
+    /// x86Sim: a host register that holds a guest register, and that one's offset from r15
+    struct Pinned {
+        HostLoc loc;
+        s32 offset;
+    };
+    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<Pinned> pinned = {});
 
     /// without: an argument that is not defined, as the instruction computes it itself (EmitContext::computed_at_use)
     ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
@@ -138,7 +143,20 @@ public:
     /// is written, FreePinned moves what is still needed of its old value (beyond the arguments of `args`' instruction).
     void FreePinned(const Xbyak::Reg64& reg);
     void FreeAllPinned();
+    /// x86Sim: a read of a guest register that is not pinned (X0 to X30): the value stays in the JitState, an operand in memory
+    /// for whoever can take one, and is loaded when something needs it in a register. Before the guest register is written,
+    /// FreeStored loads it for those that still need the old value. false: load it, another read's value is there.
+    bool DefineStored(IR::Inst* inst, size_t guest);
+    void FreeStored(size_t guest);
+    void FreeAllStored();
+    /// The value is only there, and the current instruction is the last to use it
+    bool IsStored(const Argument& arg) const;
+    bool IsStoredIn(const Argument& arg, size_t guest) const;
+    /// For a value that nothing reads
+    void DefineUnread(IR::Inst* inst);
     bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
+    /// x86Sim: of two operands that may change places, puts the one first that a UseScratchGpr takes over without a copy
+    void OrderForScratch(ArgumentInfo& args) const;
     /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
     /// copy asked for is that one where nothing still needs its old value. Cleared by EndOfAllocScope.
     std::optional<HostLoc> result_hint;
@@ -185,7 +203,10 @@ private:
 
     std::vector<HostLoc> gpr_order;
     std::vector<HostLoc> xmm_order;
-    std::vector<HostLoc> pinned;
+    std::vector<Pinned> pinned;
+    // x86Sim: HostCall: the pinned registers that C++ does not keep, in the JitState until the end of the instruction, and what
+    // values they held: these stay theirs
+    std::vector<std::pair<Pinned, HostLocInfo>> stored_pinned;
     bool IsPinned(HostLoc loc) const;
     bool TakeResultHint(std::span<const HostLoc> desired_locations);
     bool in_host_call = false;
@@ -220,7 +241,7 @@ private:
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only
     // those (ReleaseAll() of an untouched one changes nothing): it walked all 96 (16 GPRs, 16 XMMs, 64 spill slots)
     // after every IR instruction, ~5% of translating.
-    std::array<u64, 2> scope_dirty{};
+    std::array<u64, 3> scope_dirty{};
     HostLocInfo& LocInfo(HostLoc loc);
     const HostLocInfo& LocInfo(HostLoc loc) const;
 
@@ -230,6 +251,7 @@ private:
     void EmitExchange(HostLoc a, HostLoc b);
 
     Xbyak::Address SpillToOpArg(HostLoc loc);
+    Xbyak::Address GuestToOpArg(HostLoc loc);
 };
 
 }  // namespace Dynarmic::Backend::X64

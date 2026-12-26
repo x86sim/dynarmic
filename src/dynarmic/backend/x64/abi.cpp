@@ -120,6 +120,14 @@ void ABI_PopCallerSaveRegistersAndAdjustStack(BlockOfCode& code, size_t frame_si
     ABI_PopRegistersAndAdjustStack(code, frame_size, ABI_ALL_CALLER_SAVE);
 }
 
+void ABI_PushRegistersAndAdjustStack(BlockOfCode& code, const std::vector<HostLoc>& regs) {
+    ABI_PushRegistersAndAdjustStack(code, 0, regs);
+}
+
+void ABI_PopRegistersAndAdjustStack(BlockOfCode& code, const std::vector<HostLoc>& regs) {
+    ABI_PopRegistersAndAdjustStack(code, 0, regs);
+}
+
 void ABI_PushCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc exception) {
     std::vector<HostLoc> regs;
     std::remove_copy(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end(), std::back_inserter(regs), exception);

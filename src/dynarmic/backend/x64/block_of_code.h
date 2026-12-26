@@ -36,6 +36,8 @@ struct RunCodeCallbacks {
     // x86Sim Perf 14: emitted where RunCode returns to its caller (stores pinned guest registers)
     std::function<void(BlockOfCode&)> exit_hook;
     bool host_call_stack = false;  // x86Sim: guest calls are host calls (A64EmitX64::EmitCallTerminal)
+    // x86Sim: stores (true) or loads the pinned guest registers that a call into C++ does not keep
+    std::function<void(BlockOfCode&, bool)> pinned_around_call;
 };
 
 /// x86Sim: the next BlockOfCode is placed at this address when that range is free (shared AOT image).
@@ -125,7 +127,8 @@ public:
     void UpdateTicks();
     /// Code emitter: Performs a block lookup based on current state
     /// @note this clobbers ABI caller-save registers
-    void LookupBlock();
+    /// keep_pinned: the pinned guest registers C++ does not keep are stored before and loaded after it
+    void LookupBlock(bool keep_pinned = true);
 
     /// Code emitter: Load required flags for conditional cond from rax into host rflags
     void LoadRequiredFlagsForCondFromRax(IR::Cond cond);

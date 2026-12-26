@@ -84,7 +84,9 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
             for (const auto& [key, fn] : *fallbacks) {
                 if (mcl::bit_cast<u64>(fn) == fc.call_rip) {
                     const auto [ordered, bitsize, vaddr_idx, value_idx] = key;
-                    address_reg = value_idx == 8 ? 9 : 8;
+                    for (address_reg = 0; address_reg == 4 || address_reg == value_idx || IsPinnedHost(address_reg);) {
+                        address_reg++;
+                    }
                     fc.call_rip = mcl::bit_cast<u64>(fallbacks->at(std::make_tuple(ordered, bitsize, address_reg, value_idx)));
                     break;
                 }
@@ -457,16 +459,17 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
 
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
-    const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
-    const Xbyak::Reg64 tmp2 = ctx.reg_alloc.ScratchGpr();
+    const auto tmp = OwnReservation(ctx) ? std::nullopt : std::optional{ctx.reg_alloc.ScratchGpr()};
+    const auto tmp2 = tmp ? std::optional{ctx.reg_alloc.ScratchGpr()} : std::nullopt;
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
-    EmitExclusiveLock(code, conf, tmp, tmp2.cvt32());
+    if (tmp) {
+        EmitExclusiveLock(code, conf, *tmp, tmp2->cvt32());
+    }
 
     code.mov(code.byte[r15 + AxxJSO(exclusive_state)], u8(1));
-    EmitExclusiveSlotPointer(code, conf, tmp, false);
-    code.mov(qword[tmp], vaddr);
+    code.mov(qword[EmitExclusiveSlot(code, conf, tmp, false)], vaddr);
 
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
     if (fastmem_marker) {
@@ -499,10 +502,11 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
         code.call(wrapped_fn);
     }
 
-    EmitExclusiveSlotPointer(code, conf, tmp, true);
-    EmitWriteMemoryMov<bitsize>(code, tmp, value_idx, false);
+    EmitWriteMemoryMov<bitsize>(code, EmitExclusiveSlot(code, conf, tmp, true), value_idx, false);
 
-    EmitExclusiveUnlock(code, conf, tmp, tmp2.cvt32());
+    if (tmp) {
+        EmitExclusiveUnlock(code, conf, *tmp, tmp2->cvt32());
+    }
 
     if constexpr (bitsize == 128) {
         ctx.reg_alloc.DefineValue(inst, Xbyak::Xmm{value_idx});
@@ -537,30 +541,34 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
         }
     }();
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
-    const Xbyak::Reg32 status = ctx.reg_alloc.ScratchGpr().cvt32();
-    const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
+    const auto tmp = OwnReservation(ctx) ? std::nullopt : std::optional{ctx.reg_alloc.ScratchGpr()};
+    const Xbyak::Reg32 status = tmp ? ctx.reg_alloc.ScratchGpr().cvt32() : eax;  // (eax: the unlock below needs it)
 
     const auto wrapped_fn = exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value.getIdx())];
 
-    EmitExclusiveLock(code, conf, tmp, eax);
+    if (tmp) {
+        EmitExclusiveLock(code, conf, *tmp, eax);
+    }
 
     SharedLabel end = GenSharedLabel();
 
-    EmitExclusiveSlotPointer(code, conf, tmp, false);
+    const auto address_slot = EmitExclusiveSlot(code, conf, tmp, false);
     code.mov(status, u32(1));
     code.cmp(code.byte[r15 + AxxJSO(exclusive_state)], u8(0));
     code.je(*end, code.T_NEAR);
-    code.cmp(qword[tmp], vaddr);
+    code.cmp(qword[address_slot], vaddr);
     code.jne(*end, code.T_NEAR);
 
-    EmitExclusiveTestAndClear(code, conf, vaddr, tmp, rax);
+    if (tmp) {
+        EmitExclusiveTestAndClear(code, conf, vaddr, *tmp, rax);
+    }
 
     code.mov(code.byte[r15 + AxxJSO(exclusive_state)], u8(0));
-    EmitExclusiveSlotPointer(code, conf, tmp, true);
+    const auto value_slot = EmitExclusiveSlot(code, conf, tmp, true);
 
     if constexpr (bitsize == 128) {
-        code.mov(rax, qword[tmp + 0]);
-        code.mov(rdx, qword[tmp + 8]);
+        code.mov(rax, qword[value_slot + 0]);
+        code.mov(rdx, qword[value_slot + 8]);
         if (code.HasHostFeature(HostFeature::SSE41)) {
             code.movq(rbx, value);
             code.pextrq(rcx, value, 1);
@@ -571,7 +579,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
             code.movq(rcx, xmm0);
         }
     } else {
-        EmitReadMemoryMov<bitsize>(code, rax.getIdx(), tmp, false);
+        EmitReadMemoryMov<bitsize>(code, rax.getIdx(), value_slot, false);
     }
 
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
@@ -610,6 +618,9 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
         }
 
         code.setnz(status.cvt8());
+        if (!tmp) {
+            code.movzx(status, status.cvt8());
+        }
 
         ctx.deferred_emits.emplace_back([=, this] {
             code.L(*abort);
@@ -638,7 +649,9 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
 
     code.L(*end);
 
-    EmitExclusiveUnlock(code, conf, tmp, eax);
+    if (tmp) {
+        EmitExclusiveUnlock(code, conf, *tmp, eax);
+    }
 
     ctx.reg_alloc.DefineValue(inst, status);
 
