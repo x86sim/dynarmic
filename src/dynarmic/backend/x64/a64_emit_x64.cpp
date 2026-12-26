@@ -3008,6 +3008,9 @@ void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
         return;
     }
 
+    if (ctx.reg_alloc.DefineStored(inst, static_cast<size_t>(reg))) {
+        return;
+    }
     const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr().cvt32();
     code.mov(result, dword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)]);
     ctx.reg_alloc.DefineValue(inst, result);
@@ -3020,6 +3023,9 @@ void A64EmitX64::EmitA64GetX(A64EmitContext& ctx, IR::Inst* inst) {
         return;
     }
 
+    if (ctx.reg_alloc.DefineStored(inst, static_cast<size_t>(reg))) {
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
     code.mov(result, qword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)]);
     ctx.reg_alloc.DefineValue(inst, result);
@@ -3094,14 +3100,17 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
         if (args[1].IsImmediate()) {
             code.mov(p->cvt32(), static_cast<u32>(args[1].GetImmediateU64()));
         } else {
-            code.mov(p->cvt32(), ctx.reg_alloc.UseGpr(args[1]).cvt32());
+            OpArg value = ctx.reg_alloc.UseOpArg(args[1]);
+            value.setBit(32);
+            code.mov(p->cvt32(), *value);
         }
         return;
     }
+    ctx.reg_alloc.FreeStored(static_cast<size_t>(reg));
     const auto addr = qword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)];
     if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
-    } else if (ctx.IsZeroExtended32(inst->GetArg(1)) && args[1].IsInGpr()) {
+    } else if (ctx.IsZeroExtended32(inst->GetArg(1)) && !args[1].IsInXmm()) {
         code.mov(addr, ctx.reg_alloc.UseGpr(args[1]));  // x86Sim: zero-extended already
     } else {
         // TODO: zext tracking, xmm variant
@@ -3128,10 +3137,14 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
         } else if (args[1].IsInXmm()) {
             code.movq(*p, ctx.reg_alloc.UseXmm(args[1]));
         } else {
-            code.mov(*p, ctx.reg_alloc.UseGpr(args[1]));
+            code.mov(*p, *ctx.reg_alloc.UseOpArg(args[1]));
         }
         return;
     }
+    if (ctx.reg_alloc.IsStoredIn(args[1], static_cast<size_t>(reg))) {
+        return;
+    }
+    ctx.reg_alloc.FreeStored(static_cast<size_t>(reg));
     const auto addr = qword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)];
     if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
@@ -3272,6 +3285,7 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
     const bool had_host_call = ctx.has_host_call;
     ctx.has_host_call = true;
     ctx.reg_alloc.FreeAllPinned();
+    ctx.reg_alloc.FreeAllStored();
     ctx.reg_alloc.HostCall(nullptr);
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[0].IsImmediate());
@@ -3309,6 +3323,7 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64ExceptionRaised(A64EmitContext& ctx, IR::Inst* inst) {
     ctx.has_host_call = true;
     ctx.reg_alloc.FreeAllPinned();
+    ctx.reg_alloc.FreeAllStored();
     ctx.reg_alloc.HostCall(nullptr);
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[0].IsImmediate() && args[1].IsImmediate());
@@ -3326,6 +3341,7 @@ void A64EmitX64::EmitA64DataCacheOperationRaised(A64EmitContext& ctx, IR::Inst* 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.has_host_call = true;
     ctx.reg_alloc.FreeAllPinned();
+    ctx.reg_alloc.FreeAllStored();
     ctx.reg_alloc.HostCall(nullptr, {}, args[1], args[2]);
     EmitPinnedStore(kPinnedKept);
     Devirtualize<&A64::UserCallbacks::DataCacheOperationRaised>(conf.callbacks).EmitCall(code);
@@ -3336,6 +3352,7 @@ void A64EmitX64::EmitA64InstructionCacheOperationRaised(A64EmitContext& ctx, IR:
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.has_host_call = true;
     ctx.reg_alloc.FreeAllPinned();
+    ctx.reg_alloc.FreeAllStored();
     ctx.reg_alloc.HostCall(nullptr, {}, args[0], args[1]);
     EmitPinnedStore(kPinnedKept);
     Devirtualize<&A64::UserCallbacks::InstructionCacheOperationRaised>(conf.callbacks).EmitCall(code);
@@ -3369,6 +3386,7 @@ void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, I
 
     ctx.has_host_call = true;
     ctx.reg_alloc.FreeAllPinned();
+    ctx.reg_alloc.FreeAllStored();
     ctx.reg_alloc.HostCall(nullptr);
     EmitPinnedStore(kPinnedKept);
     Devirtualize<&A64::UserCallbacks::InstructionSynchronizationBarrierRaised>(conf.callbacks).EmitCall(code);

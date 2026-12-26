@@ -143,6 +143,17 @@ public:
     /// is written, FreePinned moves what is still needed of its old value (beyond the arguments of `args`' instruction).
     void FreePinned(const Xbyak::Reg64& reg);
     void FreeAllPinned();
+    /// x86Sim: a read of a guest register that is not pinned (X0 to X30): the value stays in the JitState, an operand in memory
+    /// for whoever can take one, and is loaded when something needs it in a register. Before the guest register is written,
+    /// FreeStored loads it for those that still need the old value. false: load it, another read's value is there.
+    bool DefineStored(IR::Inst* inst, size_t guest);
+    void FreeStored(size_t guest);
+    void FreeAllStored();
+    /// The value is only there, and the current instruction is the last to use it
+    bool IsStored(const Argument& arg) const;
+    bool IsStoredIn(const Argument& arg, size_t guest) const;
+    /// For a value that nothing reads
+    void DefineUnread(IR::Inst* inst);
     bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
     /// x86Sim: of two operands that may change places, puts the one first that a UseScratchGpr takes over without a copy
     void OrderForScratch(ArgumentInfo& args) const;
@@ -230,7 +241,7 @@ private:
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only
     // those (ReleaseAll() of an untouched one changes nothing): it walked all 96 (16 GPRs, 16 XMMs, 64 spill slots)
     // after every IR instruction, ~5% of translating.
-    std::array<u64, 2> scope_dirty{};
+    std::array<u64, 3> scope_dirty{};
     HostLocInfo& LocInfo(HostLoc loc);
     const HostLocInfo& LocInfo(HostLoc loc) const;
 
@@ -240,6 +251,7 @@ private:
     void EmitExchange(HostLoc a, HostLoc b);
 
     Xbyak::Address SpillToOpArg(HostLoc loc);
+    Xbyak::Address GuestToOpArg(HostLoc loc);
 };
 
 }  // namespace Dynarmic::Backend::X64
