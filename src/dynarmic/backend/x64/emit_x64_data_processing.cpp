@@ -1223,6 +1223,7 @@ void EmitX64::EmitSub64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitMul32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
     if (args[1].IsImmediate()) {
@@ -1238,6 +1239,7 @@ void EmitX64::EmitMul32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitMul64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
@@ -1360,8 +1362,31 @@ void EmitX64::EmitSignedDiv64(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, rax);
 }
 
+// x86Sim: a mask of the low 8, 16 or 32 bits is a zero extension, which needs no copy of its operand
+static bool EmitMask(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, RegAlloc::ArgumentInfo& args, int bitsize) {
+    const u64 mask = args[1].IsImmediate() && !args[0].IsImmediate() ? args[1].GetImmediateU64() : 0;
+    if (mask != 0xFF && mask != 0xFFFF && (mask != 0xFFFF'FFFF || bitsize == 32)) {
+        return false;
+    }
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    if (mask == 0xFF) {
+        code.movzx(result.cvt32(), source.cvt8());
+    } else if (mask == 0xFFFF) {
+        code.movzx(result.cvt32(), source.cvt16());
+    } else {
+        code.mov(result.cvt32(), source.cvt32());
+    }
+    ctx.reg_alloc.DefineValue(inst, result);
+    return true;
+}
+
 void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
+    if (EmitMask(code, ctx, inst, args, 32)) {
+        return;
+    }
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
 
@@ -1381,6 +1406,10 @@ void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
+    if (EmitMask(code, ctx, inst, args, 64)) {
+        return;
+    }
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
 
@@ -1466,6 +1495,7 @@ void EmitX64::EmitAndNot64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitEor32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
 
@@ -1485,6 +1515,7 @@ void EmitX64::EmitEor32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitEor64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
 
@@ -1504,6 +1535,7 @@ void EmitX64::EmitEor64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitOr32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
 
@@ -1523,6 +1555,7 @@ void EmitX64::EmitOr32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitOr64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.OrderForScratch(args);
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
 
@@ -1570,36 +1603,41 @@ void EmitX64::EmitNot64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitSignExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movsx(result.cvt32(), result.cvt8());
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.movsx(result.cvt32(), source.cvt8());
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
 void EmitX64::EmitSignExtendHalfToWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movsx(result.cvt32(), result.cvt16());
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.movsx(result.cvt32(), source.cvt16());
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
 void EmitX64::EmitSignExtendByteToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movsx(result.cvt64(), result.cvt8());
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.movsx(result.cvt64(), source.cvt8());
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
 void EmitX64::EmitSignExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movsx(result.cvt64(), result.cvt16());
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.movsx(result.cvt64(), source.cvt16());
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
 void EmitX64::EmitSignExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movsxd(result.cvt64(), result.cvt32());
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.movsxd(result.cvt64(), source.cvt32());
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
@@ -1609,8 +1647,9 @@ void EmitX64::EmitZeroExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(inst, args[0]);  // x86Sim: the load extended it
         return;
     }
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movzx(result.cvt32(), result.cvt8());
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.movzx(result.cvt32(), source.cvt8());
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
@@ -1620,8 +1659,9 @@ void EmitX64::EmitZeroExtendHalfToWord(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(inst, args[0]);  // x86Sim: the load extended it
         return;
     }
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movzx(result.cvt32(), result.cvt16());
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.movzx(result.cvt32(), source.cvt16());
     ctx.reg_alloc.DefineValue(inst, result);
 }
 

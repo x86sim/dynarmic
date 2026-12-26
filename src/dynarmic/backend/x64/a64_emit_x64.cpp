@@ -606,8 +606,57 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     return bd;
 }
 
-// The host register of the pinned guest register that the instruction after `it` writes its result to, for operations that
-// only compute and plain loads: nothing sees the guest's registers between the two but the load's fault, which comes first.
+// Instructions that compute a value and do nothing else: no fault, no call into C++, no guest register.
+static bool OnlyComputes(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::Add32:
+    case IR::Opcode::Add64:
+    case IR::Opcode::Sub32:
+    case IR::Opcode::Sub64:
+    case IR::Opcode::Mul32:
+    case IR::Opcode::Mul64:
+    case IR::Opcode::And32:
+    case IR::Opcode::And64:
+    case IR::Opcode::AndNot32:
+    case IR::Opcode::AndNot64:
+    case IR::Opcode::Or32:
+    case IR::Opcode::Or64:
+    case IR::Opcode::Eor32:
+    case IR::Opcode::Eor64:
+    case IR::Opcode::Not32:
+    case IR::Opcode::Not64:
+    case IR::Opcode::LogicalShiftLeft32:
+    case IR::Opcode::LogicalShiftLeft64:
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::LogicalShiftRight64:
+    case IR::Opcode::ArithmeticShiftRight32:
+    case IR::Opcode::ArithmeticShiftRight64:
+    case IR::Opcode::LogicalShiftLeftMasked32:
+    case IR::Opcode::LogicalShiftLeftMasked64:
+    case IR::Opcode::LogicalShiftRightMasked32:
+    case IR::Opcode::LogicalShiftRightMasked64:
+    case IR::Opcode::RotateRight32:
+    case IR::Opcode::RotateRight64:
+    case IR::Opcode::CountLeadingZeros32:
+    case IR::Opcode::CountLeadingZeros64:
+    case IR::Opcode::ConditionalSelect32:
+    case IR::Opcode::ConditionalSelect64:
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::ZeroExtendWordToLong:
+    case IR::Opcode::SignExtendByteToWord:
+    case IR::Opcode::SignExtendHalfToWord:
+    case IR::Opcode::SignExtendByteToLong:
+    case IR::Opcode::SignExtendHalfToLong:
+    case IR::Opcode::SignExtendWordToLong:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The host register of the pinned guest register that `it`'s result is written to soon, for operations that only compute and plain
+// loads: between the two nothing sees the guest's registers (a load's own fault comes first) or uses this one.
 std::optional<HostLoc> A64EmitX64::ResultHint(IR::Block& block, IR::Block::iterator it) const {
     switch (it->GetOpcode()) {
     case IR::Opcode::A64ReadMemory8:
@@ -618,55 +667,32 @@ std::optional<HostLoc> A64EmitX64::ResultHint(IR::Block& block, IR::Block::itera
             return std::nullopt;
         }
         break;
-    case IR::Opcode::Add32:
-    case IR::Opcode::Add64:
-    case IR::Opcode::Sub32:
-    case IR::Opcode::Sub64:
-    case IR::Opcode::And32:
-    case IR::Opcode::And64:
-    case IR::Opcode::AndNot32:
-    case IR::Opcode::AndNot64:
-    case IR::Opcode::Or32:
-    case IR::Opcode::Or64:
-    case IR::Opcode::Eor32:
-    case IR::Opcode::Eor64:
-    case IR::Opcode::LogicalShiftLeft32:
-    case IR::Opcode::LogicalShiftLeft64:
-    case IR::Opcode::LogicalShiftRight32:
-    case IR::Opcode::LogicalShiftRight64:
-    case IR::Opcode::ArithmeticShiftRight32:
-    case IR::Opcode::ArithmeticShiftRight64:
-    case IR::Opcode::ConditionalSelect32:
-    case IR::Opcode::ConditionalSelect64:
-    case IR::Opcode::ZeroExtendByteToWord:
-    case IR::Opcode::ZeroExtendHalfToWord:
-    case IR::Opcode::SignExtendByteToLong:
-    case IR::Opcode::SignExtendHalfToLong:
-    case IR::Opcode::SignExtendWordToLong:
-        break;
     default:
-        return std::nullopt;
-    }
-    const auto next = std::next(it);
-    if (next == block.end()) {
-        return std::nullopt;
-    }
-    const auto writes = [&](size_t arg, int guest) -> std::optional<HostLoc> {
-        const auto p = PinnedHost(guest);
-        if (!p || next->GetArg(arg).IsImmediate() || next->GetArg(arg).GetInst() != &*it) {
+        if (!OnlyComputes(it->GetOpcode())) {
             return std::nullopt;
         }
-        return static_cast<HostLoc>(p->getIdx());
-    };
-    switch (next->GetOpcode()) {
-    case IR::Opcode::A64SetX:
-    case IR::Opcode::A64SetW:
-        return writes(1, static_cast<int>(next->GetArg(0).GetA64RegRef()));
-    case IR::Opcode::A64SetSP:
-        return writes(0, 31);
-    default:
-        return std::nullopt;
     }
+    u32 used = 0;  // guest registers
+    auto next = std::next(it);
+    for (int far = 0; far < 8 && next != block.end(); far++, ++next) {
+        const IR::Opcode op = next->GetOpcode();
+        const bool set = op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetW || op == IR::Opcode::A64SetSP;
+        const bool get = op == IR::Opcode::A64GetX || op == IR::Opcode::A64GetW || op == IR::Opcode::A64GetSP;
+        if (set || get) {
+            const bool sp = op == IR::Opcode::A64SetSP || op == IR::Opcode::A64GetSP;
+            const int guest = sp ? 31 : static_cast<int>(next->GetArg(0).GetA64RegRef());
+            if (set && !next->GetArg(sp ? 0 : 1).IsImmediate() && next->GetArg(sp ? 0 : 1).GetInst() == &*it) {
+                const auto p = PinnedHost(guest);
+                if (p && ((used >> guest) & 1) == 0) {
+                    return static_cast<HostLoc>(p->getIdx());
+                }
+            }
+            used |= 1u << guest;
+        } else if (!OnlyComputes(op) && op != IR::Opcode::GetNZCVFromOp && op != IR::Opcode::A64SetNZCV && op != IR::Opcode::LeastSignificantWord && op != IR::Opcode::Identity) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
 }
 
 // Lets `block` start where the final jump of the block emitted right before it is, when that jump goes to it. What makes the

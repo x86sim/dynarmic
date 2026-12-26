@@ -381,6 +381,19 @@ bool RegAlloc::IsIn(const Argument& arg, const Xbyak::Reg64& reg) const {
     return !arg.IsImmediate() && ValueLocation(arg.value.GetInst()) == static_cast<HostLoc>(reg.getIdx());
 }
 
+void RegAlloc::OrderForScratch(ArgumentInfo& args) const {
+    if (args[0].IsImmediate() || args[1].IsImmediate()) {
+        return;
+    }
+    const auto costs_nothing = [this](const Argument& arg) {
+        const auto loc = ValueLocation(arg.value.GetInst());
+        return loc && HostLocIsGPR(*loc) && !LocInfo(*loc).IsLocked() && LocInfo(*loc).IsLastUse() && (result_hint ? loc == result_hint : !IsPinned(*loc));
+    };
+    if (!costs_nothing(args[0]) && costs_nothing(args[1])) {
+        std::swap(args[0].value, args[1].value);
+    }
+}
+
 bool RegAlloc::TakeResultHint(std::span<const HostLoc> desired_locations) {
     if (!result_hint || desired_locations.data() != gpr_order.data()) {
         return false;

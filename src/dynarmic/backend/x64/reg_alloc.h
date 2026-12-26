@@ -144,6 +144,8 @@ public:
     void FreePinned(const Xbyak::Reg64& reg);
     void FreeAllPinned();
     bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
+    /// x86Sim: of two operands that may change places, puts the one first that a UseScratchGpr takes over without a copy
+    void OrderForScratch(ArgumentInfo& args) const;
     /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
     /// copy asked for is that one where nothing still needs its old value. Cleared by EndOfAllocScope.
     std::optional<HostLoc> result_hint;
