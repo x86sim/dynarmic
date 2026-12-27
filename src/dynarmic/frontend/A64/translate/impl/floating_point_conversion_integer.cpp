@@ -11,8 +11,18 @@ namespace Dynarmic::A64 {
 bool TranslatorVisitor::SCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
     const size_t intsize = sf ? 64 : 32;
     const auto fltsize = FPGetDataSize(type);
-    if (!fltsize || *fltsize == 16) {
+    if (!fltsize) {
         return UnallocatedEncoding();
+    }
+
+    // x86Sim: FEAT_FP16. An integer of magnitude up to 2^24 is exact in binary32, and what is larger is out of a half's range
+    // (65504) before and after the first rounding, so rounding twice gives what Arm's one rounding does.
+    if (*fltsize == 16) {
+        if (ir.current_location->FPCR().AHP()) {
+            return InterpretThisInstruction();  // no alternative half here, unlike FCVT
+        }
+        SingleToFP16(*this, Vd, ir.FPSignedFixedToSingle(X(intsize, Rn), 0, ir.current_location->FPCR().RMode()));
+        return true;
     }
 
     const IR::U32U64 intval = X(intsize, Rn);
@@ -34,8 +44,16 @@ bool TranslatorVisitor::SCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
 bool TranslatorVisitor::UCVTF_float_int(bool sf, Imm<2> type, Reg Rn, Vec Vd) {
     const size_t intsize = sf ? 64 : 32;
     const auto fltsize = FPGetDataSize(type);
-    if (!fltsize || *fltsize == 16) {
+    if (!fltsize) {
         return UnallocatedEncoding();
+    }
+
+    if (*fltsize == 16) {
+        if (ir.current_location->FPCR().AHP()) {
+            return InterpretThisInstruction();  // no alternative half here, unlike FCVT
+        }
+        SingleToFP16(*this, Vd, ir.FPUnsignedFixedToSingle(X(intsize, Rn), 0, ir.current_location->FPCR().RMode()));
+        return true;
     }
 
     const IR::U32U64 intval = X(intsize, Rn);

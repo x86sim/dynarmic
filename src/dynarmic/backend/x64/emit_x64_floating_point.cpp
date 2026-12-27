@@ -1576,14 +1576,34 @@ void EmitX64::EmitFPSingleToDouble(EmitContext& ctx, IR::Inst* inst) {
     }
 }
 
+// vcvtps2ph converts all four elements and raises the exceptions of all four. cvtsi2ss and vcvtusi2ss leave above the single
+// what the register held; no other single that the A64 front end hands over has something there.
+static bool IsFromInteger(const IR::Value& single) {
+    if (single.IsImmediate()) {
+        return false;
+    }
+    switch (single.GetInst()->GetOpcode()) {
+    case IR::Opcode::FPFixedS32ToSingle:
+    case IR::Opcode::FPFixedU32ToSingle:
+    case IR::Opcode::FPFixedS64ToSingle:
+    case IR::Opcode::FPFixedU64ToSingle:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void EmitX64::EmitFPSingleToHalf(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const auto rounding_mode = static_cast<FP::RoundingMode>(args[1].GetImmediateU8());
     const auto round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
 
-    if (code.HasHostFeature(HostFeature::F16C) && !ctx.FPCR().AHP() && !ctx.FPCR().FZ16()) {
+    if (code.HasHostFeature(HostFeature::AVX | HostFeature::F16C) && !ctx.FPCR().AHP() && !ctx.FPCR().FZ16()) {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
 
+        if (IsFromInteger(inst->GetArg(0))) {
+            code.vinsertps(result, result, result, 0b00001110);  // the other elements zero
+        }
         if (ctx.FPCR().DN()) {
             ForceToDefaultNaN<32>(code, result);
         }
