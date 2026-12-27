@@ -56,6 +56,9 @@ struct TranslationOptions {
     size_t max_side_exits = 0;
     /// x86Sim: a block never runs into this PC (its own block is special: the inline objc_msgSend probe)
     u64 side_exit_stop_pc = 0;
+
+    /// x86Sim: LDP / STP of two general-purpose registers stay two accesses (a host without 16-byte accesses that are one)
+    bool split_pairs = false;
 };
 
 /**

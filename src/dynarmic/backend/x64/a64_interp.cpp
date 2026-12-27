@@ -582,14 +582,27 @@ struct Interp {
             const u64 addr = idx == 1 ? base : base + imm;
             const bool writeback = idx == 1 || idx == 3;
             if (load) {
-                const Val a = Load(addr, bytes), b = Load(addr + bytes, bytes);
+                Val a, b;
+                if (V || sign) {
+                    a = Load(addr, bytes), b = Load(addr + bytes, bytes);
+                } else if (const Val pair = Load(addr, 2 * bytes); bytes == 8) {  // one access (STP_LDP_gen)
+                    a.lo = pair.lo, b.lo = pair.hi;
+                } else {
+                    a.lo = static_cast<u32>(pair.lo), b.lo = pair.lo >> 32;
+                }
                 if (writeback) SetXSP(rn, base + imm);
                 Commit(a, bytes, V, rt, sign, to64);
                 Commit(b, bytes, V, rt2, sign, to64);
             } else {
                 // both values before any write: the writeback may change Rn, and Rt may be Rn
-                Store(addr, bytes, V, rt);
-                Store(addr + bytes, bytes, V, rt2);
+                if (V) {
+                    Store(addr, bytes, V, rt);
+                    Store(addr + bytes, bytes, V, rt2);
+                } else if (bytes == 8) {
+                    cb->MemoryWrite128(addr, A64::Vector{X(rt), X(rt2)});
+                } else {
+                    cb->MemoryWrite64(addr, static_cast<u32>(X(rt)) | X(rt2) << 32);
+                }
                 if (writeback) SetXSP(rn, base + imm);
             }
             return true;

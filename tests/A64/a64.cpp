@@ -2787,3 +2787,78 @@ TEST_CASE("A64: SQABS", "[a64]") {
     CHECK(jit.GetVector(13) == Vector{0x763E4B7043BC0AC5, 0x5FDD5D671D399E2});
     CHECK(FP::FPSR{(uint32_t)jit.GetRegister(13)}.QC() == 0);
 }
+
+namespace {
+
+// Writes down the size and address of every access
+class PairTestEnv : public A64TestEnv {
+public:
+    std::vector<std::pair<int, u64>> accesses;
+
+    std::uint32_t MemoryRead32(u64 vaddr) override { return Note(4, vaddr), A64TestEnv::MemoryRead32(vaddr); }
+    std::uint64_t MemoryRead64(u64 vaddr) override { return Note(8, vaddr), A64TestEnv::MemoryRead64(vaddr); }
+    Vector MemoryRead128(u64 vaddr) override { return Note(16, vaddr), A64TestEnv::MemoryRead128(vaddr); }
+    void MemoryWrite32(u64 vaddr, std::uint32_t value) override { Note(-4, vaddr), A64TestEnv::MemoryWrite32(vaddr, value); }
+    void MemoryWrite64(u64 vaddr, std::uint64_t value) override { Note(-8, vaddr), A64TestEnv::MemoryWrite64(vaddr, value); }
+    void MemoryWrite128(u64 vaddr, Vector value) override { Note(-16, vaddr), A64TestEnv::MemoryWrite128(vaddr, value); }
+
+private:
+    // (the test environment's larger accesses are made of its smaller ones)
+    void Note(int size, u64 vaddr) {
+        if (!accesses.empty()) {
+            const auto [last_size, last] = accesses.back();
+            if (std::abs(last_size) > std::abs(size) && vaddr >= last && vaddr < last + static_cast<u64>(std::abs(last_size))) {
+                return;
+            }
+        }
+        accesses.emplace_back(size, vaddr);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("A64: a pair of registers is one access", "[a64]") {
+    PairTestEnv env;
+    A64::UserConfig jit_user_config{};
+    jit_user_config.callbacks = &env;
+    A64::Jit jit{jit_user_config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    code.STP(X1, X2, X0);
+    code.LDP(X3, X4, X0);
+    code.STP(X1, XZR, X0, PRE_INDEXED, 32);
+    code.LDP(X5, X6, X0, POST_INDEXED, 32);
+    code.STNP(XZR, XZR, X0);
+    code.LDNP(X7, X8, X0);
+    code.STP(W1, W2, X0, 16);
+    code.LDP(W9, W10, X0, 16);
+    // the thread's own stack
+    code.STP(X20, X19, SP, 16);
+    code.LDP(X22, X21, X29);
+
+    jit.SetPC(0);
+    jit.SetSP(0x2000);
+    jit.SetRegister(0, 0x1000);
+    jit.SetRegister(1, 0x1111'2222'3333'4444);
+    jit.SetRegister(2, 0x5555'6666'7777'8888);
+    jit.SetRegister(19, 0x1919'1919'1919'1919);
+    jit.SetRegister(20, 0x2020'2020'2020'2020);
+    jit.SetRegister(29, 0x2010);
+    env.ticks_left = env.code_mem.size();
+    jit.Run();
+
+    CHECK(env.accesses == std::vector<std::pair<int, u64>>{
+                              {-16, 0x1000}, {16, 0x1000}, {-16, 0x1020}, {16, 0x1020}, {-16, 0x1040}, {16, 0x1040}, {-8, 0x1050}, {8, 0x1050},
+                              {-8, 0x2010}, {-8, 0x2018}, {8, 0x2018}, {8, 0x2010}});
+    CHECK(jit.GetRegister(0) == 0x1040);
+    CHECK(jit.GetRegister(3) == 0x1111'2222'3333'4444);
+    CHECK(jit.GetRegister(4) == 0x5555'6666'7777'8888);
+    CHECK(jit.GetRegister(5) == 0x1111'2222'3333'4444);
+    CHECK(jit.GetRegister(6) == 0);
+    CHECK(jit.GetRegister(7) == 0);
+    CHECK(jit.GetRegister(8) == 0);
+    CHECK(jit.GetRegister(9) == 0x3333'4444);
+    CHECK(jit.GetRegister(10) == 0x7777'8888);
+    CHECK(jit.GetRegister(21) == 0x1919'1919'1919'1919);
+    CHECK(jit.GetRegister(22) == 0x2020'2020'2020'2020);
+}

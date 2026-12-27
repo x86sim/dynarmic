@@ -7,6 +7,18 @@
 
 namespace Dynarmic::A64 {
 
+// x86Sim: with FEAT_LSE2, which Apple's chips have, an LDP / STP of two general-purpose registers is one access: 16 bytes at
+// an aligned address, 8 bytes anywhere within 16 aligned ones. (LDPSW and pairs of vector registers are two.) Runtimes read
+// such pairs without a lock. Objective-C's method cache has its key, the selector, in the high half, Swift's caches of
+// protocol conformances have it, the type, in the low half, so no order of two accesses is right for both: a reader of
+// the wrong one takes the new key with the old value.
+// Pairs with SP or the frame pointer as the base stay two accesses. They are 19 of 20, in the thread's own frame, and their
+// halves are often stored one by one just before, where a load of 16 bytes has to wait for both stores. (Not right for a
+// local variable of 16 bytes that other threads change while its own function reads it with LDP.)
+static bool IsOwnStack(Reg Rn) {
+    return Rn == Reg::SP || Rn == Reg::R29;
+}
+
 bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, Imm<1> L, Imm<7> imm7, Reg Rt2, Reg Rn, Reg Rt) {
     if ((L == 0 && opc.Bit<0>() == 1) || opc == 0b11) {
         return UnallocatedEncoding();
@@ -42,8 +54,18 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     }
 
     const size_t dbytes = datasize / 8;
+    const bool one_access = !options.split_pairs && !signed_ && !IsOwnStack(Rn);
     switch (memop) {
     case IR::MemOp::STORE: {
+        if (one_access) {
+            const bool zero = Rt == Reg::ZR && Rt2 == Reg::ZR;
+            if (datasize == 64) {
+                Mem(address, 16, IR::AccType::NORMAL, zero ? ir.ZeroVector() : ir.Pack2x64To1x128(X(64, Rt), X(64, Rt2)));
+            } else {
+                Mem(address, 8, IR::AccType::NORMAL, zero ? ir.Imm64(0) : ir.Pack2x32To1x64(X(32, Rt), X(32, Rt2)));
+            }
+            break;
+        }
         const IR::U32U64 data1 = X(datasize, Rt);
         const IR::U32U64 data2 = X(datasize, Rt2);
         Mem(address, dbytes, IR::AccType::NORMAL, data1);
@@ -51,10 +73,20 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
         break;
     }
     case IR::MemOp::LOAD: {
-        // x86Sim: high half first. On arm64 an aligned 16-byte LDP/STP is single-copy atomic (LSE2) and objc relies
-        // on it (bucket_t {imp, sel}: stp writer, ldp readers in msgSend/cache_getImp). Emulated as two 8-byte
-        // accesses, STP stores low then high; under x86 TSO a reader that loads high then low can never pair a new
-        // high (sel) with a stale low (imp), which made threads jump to `0 ^ class` on a racing cache insert.
+        if (one_access) {
+            if (datasize == 64) {
+                const IR::U128 pair = Mem(address, 16, IR::AccType::NORMAL);
+                X(64, Rt, ir.VectorGetElement(64, pair, 0));
+                X(64, Rt2, ir.VectorGetElement(64, pair, 1));
+            } else {
+                const IR::U64 pair = Mem(address, 8, IR::AccType::NORMAL);
+                X(32, Rt, ir.LeastSignificantWord(pair));
+                X(32, Rt2, ir.MostSignificantWord(pair).result);
+            }
+            break;
+        }
+        // x86Sim: high half first. STP stores low then high, so with x86's order of memory accesses a new high half never
+        // comes with an old low one (split_pairs: at least Objective-C's method cache is right)
         const IR::U32U64 data2 = Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL);
         const IR::U32U64 data1 = Mem(address, dbytes, IR::AccType::NORMAL);
         if (signed_) {

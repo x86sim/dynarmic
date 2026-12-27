@@ -1011,6 +1011,7 @@ private:
             topts.fuse_svc_ret = conf.fuse_svc_ret;
             topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;
             topts.side_exit_stop_pc = conf.inline_objc_msgsend;
+            topts.split_pairs = !block_of_code.HasHostFeature(HostFeature::AVX);  // (Intel and AMD promise it with AVX)
             IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, topts);
             if (in_background && unreadable) {
                 return nullptr;  // its own thread translates it, if it still gets there
