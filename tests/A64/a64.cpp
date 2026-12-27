@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <algorithm>
+#include <bit>
+#include <vector>
+
 #include <boost/variant/get.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <oaknut/oaknut.hpp>
@@ -2593,6 +2597,97 @@ TEST_CASE("A64: FJCVTZS", "[a64]") {
             check(u64(negative) << 63 | exponent << 52 | fraction, static_cast<u32>(negative ? 0 - low : low), fits && !is_fraction ? Z : 0, !fits ? IOC : is_fraction ? IXC : 0, 0);
         }
     }
+}
+
+TEST_CASE("A64: SCVTF and UCVTF of a general register to a half", "[a64]") {
+    constexpr u32 IXC = 0x10, OFC = 0x04, FZ16 = 1 << 19, AHP = 1 << 26;
+
+    // Arm's definition. An Apple M1 gives the same for every magnitude below 70,000 and around each power of two.
+    const auto convert = [](u64 value, bool is_64_bit, bool is_signed, u32 rmode) -> std::pair<u64, u32> {
+        const bool negative = is_signed && (is_64_bit ? value >> 63 : value >> 31 & 1);
+        const u64 number = negative ? 0 - value : value;
+        const u64 magnitude = is_64_bit ? number : static_cast<u32>(number);
+        if (magnitude == 0) {
+            return {0, 0};
+        }
+        const int exponent = 63 - std::countl_zero(magnitude);
+        const int shift = std::max(exponent - 10, 0);
+        const u64 rest = magnitude & ((u64(1) << shift) - 1);
+        const u64 mantissa = exponent < 10 ? magnitude << (10 - exponent) : magnitude >> shift;
+        const u64 tie = u64(1) << shift >> 1;
+        const bool to_nearest = rmode == 0;
+        const bool away_from_zero = rmode == (negative ? 2u : 1u);
+        const bool round_up = to_nearest ? rest > tie || (rest == tie && rest != 0 && (mantissa & 1) != 0) : away_from_zero && rest != 0;
+        const u64 half = (u64(exponent + 14) << 10) + mantissa + round_up;
+        const u64 sign = u64(negative) << 15;
+        if (half >= 0x7C00) {
+            return {sign | (to_nearest || away_from_zero ? 0x7C00 : 0x7BFF), OFC | IXC};
+        }
+        return {sign | half, rest != 0 ? IXC : 0};
+    };
+
+    std::vector<u64> values;
+    for (u64 i = 0; i < 4200; i++) {
+        values.insert(values.end(), {i, 0 - i, i | 0xFFFFFFFF00000000, i | 0x0000000100000000});
+    }
+    for (int bit = 12; bit < 64; bit++) {
+        for (const u64 power : {u64(1) << bit, 0 - (u64(1) << bit)}) {
+            values.insert(values.end(), {power - 2, power - 1, power, power + 1, power + 2, power + RandInt<u64>(0, (u64(1) << bit) - 1)});
+        }
+    }
+    for (u64 i = 65500; i < 65540; i++) {
+        values.insert(values.end(), {i, 0 - i});  // where a half overflows, in each rounding mode
+    }
+
+    for (const u32 instruction : {0x1EE20040u, 0x1EE30040u, 0x9EE20040u, 0x9EE30040u}) {  // [su]cvtf h0, w2 / x2
+        const bool is_64_bit = instruction >> 31, is_signed = (instruction & 0x10000) == 0;
+        A64TestEnv env;
+        A64::Jit jit{A64::UserConfig{&env}};
+        oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+        for (int i = 1; i < 32; i++) {
+            code.EOR(oaknut::VReg_16B{i}, oaknut::VReg_16B{i}, V0.B16());  // the host's vector registers hold something
+        }
+        env.code_mem.emplace_back(instruction);
+        env.code_mem.emplace_back(0x14000000);  // b .
+
+        for (const u32 other_bits : {0u, FZ16}) {
+            for (u32 rmode = 0; rmode < 4; rmode++) {
+                const u32 fpcr = rmode << 22 | other_bits;
+                jit.SetFpcr(fpcr);
+                for (const u64 value : values) {
+                    CAPTURE(instruction, value, fpcr);
+                    const auto [half, fpsr] = convert(value, is_64_bit, is_signed, rmode);
+                    jit.SetPC(0);
+                    jit.SetFpsr(0);
+                    jit.SetVector(0, {0x7F7FFFFF7F7FFFFF, 0x7F7FFFFF7F7FFFFF});
+                    for (int i = 1; i < 32; i++) {
+                        jit.SetVector(i, {0, 0});
+                    }
+                    jit.SetRegister(2, value);
+                    env.ticks_left = env.code_mem.size();
+                    jit.Run();
+                    REQUIRE(jit.GetVector(0) == Vector{half, 0});
+                    REQUIRE(jit.GetFpsr() == fpsr);
+                }
+            }
+        }
+    }
+
+    // FPCR.AHP: left to the interpreter
+    class FallbackTestEnv final : public A64TestEnv {
+    public:
+        std::vector<u64> pcs;
+
+        void InterpreterFallback(u64 pc, size_t) override { pcs.push_back(pc); }
+    };
+    FallbackTestEnv env;
+    env.code_mem = {0xD503201F, 0x1EE30040};  // nop; ucvtf h0, w2
+    A64::Jit jit{A64::UserConfig{&env}};
+    jit.SetFpcr(AHP);
+    jit.SetPC(0);
+    env.ticks_left = 2;
+    jit.Run();
+    REQUIRE(env.pcs == std::vector<u64>{4});
 }
 
 TEST_CASE("A64: CLREX ends a reservation", "[a64]") {
