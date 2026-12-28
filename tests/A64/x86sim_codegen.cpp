@@ -527,3 +527,65 @@ TEST_CASE("x86Sim: code that a block of the image looked at for its flags change
         }
     }
 }
+
+TEST_CASE("x86Sim: the image has each of its blocks, on any page, and no others", "[a64][x86sim]") {
+    static constexpr u32 kPage = 0x1000 / 4;
+    // the first and last word of a page, several on one, empty pages between them; then what the image lacks: before, between and
+    // behind its blocks on a page, on an empty page and behind the last one
+    const std::vector<u32> has{8, 24, kPage - 2, 3 * kPage, 3 * kPage + 4, 4 * kPage - 2, 7 * kPage + 16};
+    const std::vector<u32> lacks{0, 16, 40, 2 * kPage, 3 * kPage + 2, 7 * kPage, 7 * kPage + 32, 9 * kPage};
+    const std::string file = "x86sim_codegen_pages." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    const u64 lo = kCode, hi = kCode + 10 * kPage * 4, stop = hi - 4;
+    const auto start = [&](Phone& phone) {
+        phone.env.code.assign(10 * kPage, kSvc);
+        for (const auto& words : {has, lacks}) {
+            for (const u32 w : words) {
+                phone.env.code[w] = 0x91000400;  // add x0, x0, #1
+                phone.env.code[w + 1] = 0xD65F03C0;
+            }
+        }
+        phone.Start();
+    };
+    {
+        Phone builder;
+        start(builder);
+        for (const u32 w : has) {
+            builder.jit->Pretranslate(kCode + w * 4);
+        }
+        REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) != 0);
+    }
+    Phone phone;
+    start(phone);
+    REQUIRE(A64::Jit::LoadPersistentCache(*phone.shared, file, uuid.data(), 1, lo, hi, true) == has.size());
+    std::remove(file.c_str());
+    for (const auto& words : {has, lacks}) {
+        for (const u32 w : words) {
+            CAPTURE(w);
+            phone.jit->SetRegister(0, w);
+            phone.jit->SetRegister(30, stop);
+            phone.Run(kCode + w * 4);
+            CHECK(phone.jit->GetRegister(0) == w + 1);
+        }
+    }
+    const auto pcs = [](std::vector<u64> descriptors) {
+        for (u64& d : descriptors) {
+            d &= (u64{1} << 56) - 1;
+        }
+        std::sort(descriptors.begin(), descriptors.end());
+        return descriptors;
+    };
+    std::vector<u64> want;
+    for (const u32 w : has) {
+        want.push_back(kCode + w * 4);
+    }
+    CHECK(pcs(A64::Jit::GetUsedImageDescriptors(*phone.shared, lo, hi)) == want);
+    const auto live = pcs(A64::Jit::GetDynamicDescriptors(*phone.shared, lo, hi));
+    for (const u32 w : lacks) {
+        CAPTURE(w);
+        CHECK(std::binary_search(live.begin(), live.end(), kCode + w * 4));
+    }
+    for (const u64 pc : want) {
+        CHECK(!std::binary_search(live.begin(), live.end(), pc));
+    }
+}

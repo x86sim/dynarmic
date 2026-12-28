@@ -917,7 +917,7 @@ constexpr u64 kWholeSlab = ~0ull;
 
 // The .idx beside a .map (PublishStaticIndex). Also part of both files' name: builds with the same layout share a name,
 // and an index in another format would be refused by every process and never replaced.
-constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '3'};
+constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '4'};
 struct PersistHeader {
     char magic[8];
     u8 uuid[16];
@@ -2204,6 +2204,8 @@ struct IndexHeader {
     char magic[8];
     u64 n_blocks, n_links, n_fm, n_cbs;
     u64 complete;  // Speed 10: every fastmem site is in the static table (MapStaticIndex may skip the image parse)
+    u64 first_page, n_pages;  // StaticImage::pages (n_pages + 1 of them, or none)
+    size_t PagesSize() const { return n_pages ? (n_pages + 1) * sizeof(u32) : 0; }
 };
 }  // namespace
 
@@ -2216,6 +2218,7 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
     const u8* begin = static_image.code_begin;
     own_groups = BuildStaticGroups();
     static_groups = own_groups.data();
+    static_image.BuildPages();
     IndexHeader h{};
     std::memcpy(h.magic, kIndexMagic, 8);
     h.n_blocks = static_image.n_blocks;
@@ -2223,15 +2226,18 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
     h.n_fm = fm.size();
     h.n_cbs = cbs.size();
     h.complete = complete;
+    h.first_page = static_image.first_page;
+    h.n_pages = static_image.n_pages;
     const size_t o_cbs = sizeof h, o_blocks = o_cbs + cbs.size() * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
                  o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_groups = o_fm + fm.size() * sizeof(FastmemTable::StaticEntry),
-                 len = o_groups + own_groups.size() * sizeof(StaticGroup);
+                 o_pages = o_groups + own_groups.size() * sizeof(StaticGroup), len = o_pages + h.PagesSize();
     const auto same = [&](const u8* m) {
         return std::memcmp(m, &h, sizeof h) == 0 && std::memcmp(m + o_cbs, cbs.data(), cbs.size() * 8) == 0 &&
                std::memcmp(m + o_blocks, static_image.blocks, h.n_blocks * sizeof(StaticImage::Block)) == 0 &&
                std::memcmp(m + o_links, static_image.links, h.n_links * sizeof(StaticImage::Link)) == 0 &&
                std::memcmp(m + o_fm, fm.data(), fm.size() * sizeof(FastmemTable::StaticEntry)) == 0 &&
-               std::memcmp(m + o_groups, own_groups.data(), own_groups.size() * sizeof(StaticGroup)) == 0;
+               std::memcmp(m + o_groups, own_groups.data(), own_groups.size() * sizeof(StaticGroup)) == 0 &&
+               std::memcmp(m + o_pages, static_image.pages, h.PagesSize()) == 0;
     };
     int fd = open(idx_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0 && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {
@@ -2245,6 +2251,7 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
                 ok = ok && std::fwrite(static_image.links, sizeof(StaticImage::Link), h.n_links, w) == h.n_links;
                 ok = ok && std::fwrite(fm.data(), sizeof(FastmemTable::StaticEntry), fm.size(), w) == fm.size();
                 ok = ok && std::fwrite(own_groups.data(), sizeof(StaticGroup), own_groups.size(), w) == own_groups.size();
+                ok = ok && std::fwrite(static_image.pages, 1, h.PagesSize(), w) == h.PagesSize();
                 const bool flushed = std::fflush(w) == 0;
                 const bool closed = std::fclose(w) == 0;
                 if (ok && flushed && closed) {
@@ -2298,6 +2305,10 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
         std::vector<FastmemTable::StaticEntry>().swap(static_fm_own);
         static_groups = reinterpret_cast<const StaticGroup*>(mb + o_groups);
         std::vector<StaticGroup>().swap(own_groups);
+        if (static_image.pages) {
+            static_image.pages = reinterpret_cast<const u32*>(mb + o_pages);
+            std::vector<u32>().swap(static_image.own_pages);
+        }
         fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), fm.size(), std::move(cbs));
     } else {
         static_fm_own = std::move(fm);
@@ -2319,7 +2330,7 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
               std::memcmp(h.magic, kIndexMagic, 8) == 0 && h.complete == 1;
     const size_t o_cbs = sizeof h, o_blocks = o_cbs + h.n_cbs * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
                  o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_groups = o_fm + h.n_fm * sizeof(FastmemTable::StaticEntry),
-                 len = o_groups + (h.n_blocks + kStaticGroup - 1) / kStaticGroup * sizeof(StaticGroup);
+                 o_pages = o_groups + (h.n_blocks + kStaticGroup - 1) / kStaticGroup * sizeof(StaticGroup), len = o_pages + h.PagesSize();
     ok = ok && static_cast<size_t>(st.st_size) == len;
     void* m = ok ? mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
@@ -2335,6 +2346,9 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     static_image.map_len = len;
     static_image.blocks = reinterpret_cast<const StaticImage::Block*>(mb + o_blocks);
     static_image.n_blocks = h.n_blocks;
+    static_image.pages = h.n_pages ? reinterpret_cast<const u32*>(mb + o_pages) : nullptr;
+    static_image.first_page = h.first_page;
+    static_image.n_pages = h.n_pages;
     static_image.links = reinterpret_cast<const StaticImage::Link*>(mb + o_links);
     static_image.n_links = h.n_links;
     static_image.dead.assign((h.n_blocks + 63) / 64, 0);

@@ -258,8 +258,38 @@ u64 EmitX64::OwnerOf(CodePtr ep) const {
 
 size_t EmitX64::StaticImage::Index(u64 desc) const {
     const Block key{desc, 0, 0};
-    const Block* it = std::lower_bound(blocks, blocks + n_blocks, key, BlockLess);
-    return it != blocks + n_blocks && it->desc == desc ? static_cast<size_t>(it - blocks) : n_blocks;
+    const Block *lo = blocks, *hi = blocks + n_blocks;
+    if (pages) {
+        const u64 p = (Pc(desc) >> 12) - first_page;
+        if (p >= n_pages) {
+            return n_blocks;
+        }
+        hi = blocks + pages[p + 1];
+        lo = blocks + pages[p];
+    }
+    const Block* it = std::lower_bound(lo, hi, key, BlockLess);
+    return it != hi && it->desc == desc ? static_cast<size_t>(it - blocks) : n_blocks;
+}
+
+void EmitX64::StaticImage::BuildPages() {
+    own_pages.clear();
+    pages = nullptr;
+    first_page = n_pages = 0;
+    if (!n_blocks) {
+        return;
+    }
+    const u64 first = Pc(blocks[0].desc) >> 12, count = (Pc(blocks[n_blocks - 1].desc) >> 12) - first + 1;
+    if (count > kMaxPages) {
+        return;
+    }
+    own_pages.reserve(count + 1);
+    for (size_t i = 0; i < n_blocks; i++) {
+        own_pages.resize((Pc(blocks[i].desc) >> 12) - first + 1, static_cast<u32>(i));  // of this page and the empty ones before it
+    }
+    own_pages.push_back(static_cast<u32>(n_blocks));
+    pages = own_pages.data();
+    first_page = first;
+    n_pages = count;
 }
 
 std::pair<const EmitX64::StaticImage::Link*, const EmitX64::StaticImage::Link*> EmitX64::StaticImage::Sites(u64 target) const {

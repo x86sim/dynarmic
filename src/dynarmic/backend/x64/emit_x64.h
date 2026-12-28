@@ -473,6 +473,14 @@ protected:
         u8* code_begin = nullptr;
         const Block* blocks = nullptr;  // sorted by (Pc(desc), desc)
         size_t n_blocks = 0;
+        // x86Sim: where each 4 KB page of guest code starts in blocks: pages[p] to pages[p + 1] are those of page first_page + p. A
+        // process looks up every block it uses at its first run, and a search of all 11 M took 24 steps through 180 MB of them.
+        // nullptr: the image's code is too spread out for it
+        const u32* pages = nullptr;
+        u64 first_page = 0;
+        size_t n_pages = 0;
+        static constexpr size_t kMaxPages = 1 << 22;  // 16 GB of guest code: 16 MB
+        void BuildPages();  // own_pages, from blocks
         const Link* links = nullptr;  // sorted by target
         size_t n_links = 0;
         // x86Sim (RAM 2): one bit per image block, in fresh anonymous zero pages instead of a zero-filled vector.
@@ -521,6 +529,7 @@ protected:
         size_t map_len = 0;
         std::vector<Block> own_blocks;
         std::vector<Link> own_links;
+        std::vector<u32> own_pages;
 
         static u64 Pc(u64 desc) { return desc & ((u64(1) << 56) - 1); }
         static bool BlockLess(const Block& a, const Block& b) { return Pc(a.desc) != Pc(b.desc) ? Pc(a.desc) < Pc(b.desc) : a.desc < b.desc; }
