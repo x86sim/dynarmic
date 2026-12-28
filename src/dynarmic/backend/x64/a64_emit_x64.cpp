@@ -3696,12 +3696,16 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
         // Calls and returns. The procedure call standard leaves the flags undefined across them, but not every bl calls a
         // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel, and Dart's
         // identity stub returns the flags of a compare that it branched on itself. They are called directly and restore no
-        // frame. The outlined pieces are one straight line, and in code that was checked for it (no_flags_returned) nothing
-        // else returns flags.
+        // frame, unless the piece makes a call itself: then it ends in "cmp; ldp x29, x30, [sp], #16; ret". The outlined
+        // pieces are one straight line: no compiler leaves a compare there that nothing reads, so one that reaches the ret
+        // without a branch is for the caller. In code that was checked for it (no_flags_returned) nothing else returns flags.
         if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
             if (path == FlagsPath::Called && !(frame_restored && conf.flags_undefined_across_calls)) {
                 flags_returned = true;
                 return done(true);
+            }
+            if (path == FlagsPath::Straight) {
+                return false;
             }
             const bool checked = path == FlagsPath::Branched && std::any_of(conf.no_flags_returned.begin(), conf.no_flags_returned.end(), [&](const auto& r) { return pc >= r.first && pc < r.second; });
             return (frame_restored || checked) && conf.flags_undefined_across_calls && done(true);
@@ -3799,7 +3803,7 @@ bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u6
         return false;
     }
     if (boost::get<IR::Term::PopRSBHint>(&terminal)) {
-        return frame_restored && conf.flags_undefined_across_calls;
+        return branched && frame_restored && conf.flags_undefined_across_calls;  // not branched: see the ret in FlagsUnreadAt
     }
     if (boost::get<IR::Term::FastDispatchHint>(&terminal)) {
         return return_pc && conf.flags_undefined_across_calls;
