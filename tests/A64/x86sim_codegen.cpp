@@ -375,6 +375,41 @@ TEST_CASE("x86Sim: flags that a function returns after it branched on them, and 
     }
 }
 
+TEST_CASE("x86Sim: flags that an outlined piece with a frame returns", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {
+        0x94000008,  // bl f
+        0x9A9F17E2,  // cset x2, eq
+        kCmpX5X5, kSvc,
+        0x94000009,  // bl g
+        0x9A9F17E2,  // cset x2, eq
+        kCmpX5X5, kSvc,
+        0xAA1E03E9,  // f: mov x9, x30: the memory of these tests doesn't keep what is stored
+        0xEB01001F,  // cmp x0, x1
+        0xA8C17BFD,  // ldp x29, x30, [sp], #16
+        0xAA0903FE,  // mov x30, x9
+        0xD65F03C0,  // ret
+        0xAA1E03E9,  // g: mov x9, x30
+        0xEB01001F,  // cmp x0, x1
+        0x14000001,  // b +4: the frame is restored in the next block
+        0xA8C17BFD,  // ldp x29, x30, [sp], #16
+        0xAA0903FE,  // mov x30, x9
+        0xD65F03C0,  // ret
+    };
+    phone.Start();
+    for (const u64 entry : {0, 4}) {
+        for (u64 x0 = 1; x0 < 4; x0++) {
+            CAPTURE(entry, x0);
+            phone.jit->SetRegister(0, x0);
+            phone.jit->SetRegister(1, 2);
+            phone.jit->SetSP(0x20000);
+            phone.jit->SetPstate(x0 == 2 ? 0 : 0x40000000);
+            phone.Run(kCode + entry * 4);
+            CHECK(phone.jit->GetRegister(2) == (x0 == 2));
+        }
+    }
+}
+
 TEST_CASE("x86Sim: a compare before an early return is stored only where a caller may read it", "[a64][x86sim]") {
     for (const bool checked : {false, true}) {
         Phone phone;

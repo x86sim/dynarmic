@@ -411,8 +411,8 @@ struct UserConfig {
     /// More than PinnedRegisters::kCalleeSaved only with fastmem_unchecked and shared_translations.
     PinnedRegisters pinned_regs;
 
-    /// x86Sim: indirect calls, and returns of functions that restore a frame, leave NZCV undefined (the procedure call
-    /// standard), so a compare before one need not store it. With shared_translations.
+    /// x86Sim: indirect calls, and returns of functions that restore a frame and branched since the compare, leave NZCV
+    /// undefined (the procedure call standard), so a compare before one need not store it. With shared_translations.
     bool flags_undefined_across_calls = true;
 
     /// x86Sim: guest code, [first, second), that was checked for functions that branch on a compare and return its flags to a
