@@ -199,8 +199,9 @@ void A64EmitX64::TranslateAgain(u64 rip, tsl::robin_set<u64>& blocks) {
         std::fprintf(stderr, "dynarmic: site %#llx faulted %llu times: block %#llx retranslated with a check\n",
                      (unsigned long long)rip, (unsigned long long)fault_sites[rip], (unsigned long long)A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC());
     }
+    const auto joined = JoinedBefore(IR::LocationDescriptor{*loc});  // (before the unlinking, which has a jump again where a nop was)
     InvalidateBasicBlocks({IR::LocationDescriptor{*loc}});
-    for (const auto& before : JoinedBefore(IR::LocationDescriptor{*loc})) {
+    for (const auto& before : joined) {
         InvalidateBasicBlocks({before});
     }
     if (shared_invalidate_gen) {
@@ -1008,14 +1009,25 @@ std::optional<HostLoc> A64EmitX64::VecHint(IR::Block& block, IR::Block::iterator
 // Lets `block` start where the final jump of the block emitted right before it is, when that jump goes to it. What makes the
 // image forget blocks when guest code changes (InvalidateCacheRanges) takes every block that starts up to kCachedBlockReach
 // before the change: all blocks that run into each other have to lie within that, in ascending order. Not after a call: what
-// it calls may change the guest code after it, and only a jump there can be unlinked for the return.
+// it calls may change the guest code after it, and only a jump there can be unlinked for the return. There, and in code that threads
+// already run, the jump stays (false).
 bool A64EmitX64::JoinFinalJump(const IR::Block& block) {
     const u64 pc = A64::LocationDescriptor{block.Location()}.PC();
-    if (!aot_successors || !final_jump || final_jump->after_call || final_jump->target != block.Location() || final_jump->site + 5 != code.getCurr<const u8*>() || final_jump->start[-1] == 0xCC ||
-        pc <= A64::LocationDescriptor{final_jump->block}.PC() || A64::LocationDescriptor{block.EndLocation()}.PC() - final_jump->chain_pc > kCachedBlockReach) {
+    if (!final_jump || final_jump->target != block.Location() || final_jump->site + 5 != code.getCurr<const u8*>()) {
         return false;
     }
-    auto& before = block_descriptors.find(final_jump->block).value();
+    const auto found = block_descriptors.find(final_jump->block);
+    if (found == block_descriptors.end()) {
+        return false;  // invalidated since
+    }
+    auto& before = found.value();
+    if (!aot_successors || final_jump->after_call || final_jump->start[-1] == 0xCC ||
+        pc <= A64::LocationDescriptor{final_jump->block}.PC() || A64::LocationDescriptor{block.EndLocation()}.PC() - final_jump->chain_pc > kCachedBlockReach) {
+        // The jump stays, and is a nop once this block is there to run into (WriteRel32). This one starts where the int3 behind it was.
+        code.SetCodePtr(final_jump->site + 4);
+        before.size--;
+        return false;
+    }
     patch_information.DropLast(final_jump->target);
     patch_information.Add(final_jump->target, PatchInformation::JOINED, before.entrypoint,
                           static_cast<s32>(final_jump->site + final_jump->stub - static_cast<const u8*>(before.entrypoint)));
@@ -1484,7 +1496,11 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             continue;
         }
         const s32 to_stub = (static_cast<s32>(l.kind_stub) >> 8) - 4;
-        std::memcpy(slab.data() + (l.site_off - base_off), &to_stub, 4);
+        u8* const site = slab.data() + (l.site_off - base_off);
+        if (site[-1] == kNop5[0]) {
+            site[-1] = 0xE9;
+        }
+        std::memcpy(site, &to_stub, 4);
     }
     std::vector<u8> pool(static_cast<size_t>(code.GetConstantPoolUsedBytes()));
     if (!pool.empty() && pool.size() <= code.GetConstantPoolTotalBytes()) {
@@ -4318,8 +4334,9 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     }
     const size_t opcode = op >= 0 ? 2 : 1;
     const u8* const start = code.getCurr();
-    if (size_t at = (reinterpret_cast<u64>(start) + opcode) & 7; at > 4) {  // the store has to be atomic
-        for (; at < 8; at++) {
+    // The store has to be atomic: of the displacement, or of a whole jump, which may become a nop (WriteRel32)
+    if (op == kJmp ? !IsWithin8(reinterpret_cast<u64>(start)) : ((reinterpret_cast<u64>(start) + opcode) & 7) > 4) {
+        for (size_t at = (reinterpret_cast<u64>(start) + (op == kJmp ? 0 : opcode)) & 7; at < 8; at++) {
             code.db(kLinkPadding);
         }
     }

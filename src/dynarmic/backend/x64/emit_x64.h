@@ -569,6 +569,10 @@ protected:
     void PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, s32 stub = 0);
     // x86Sim: links a REL32 site, or sends it to its stub (nullptr, or out of reach)
     static void WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub);
+    /// ... whose displacement, which means nothing, is an int3: as that ends a block whose jump may come back (A64EmitX64::RunsIntoNext)
+    static constexpr std::array<u8, 5> kNop5{0x0F, 0x1F, 0x44, 0x00, 0xCC};
+    /// Whether the five bytes of a jump at `opcode` are within 8 aligned ones
+    static constexpr bool IsWithin8(u64 opcode) { return (opcode & 7) <= 3; }
 };
 
 }  // namespace Dynarmic::Backend::X64

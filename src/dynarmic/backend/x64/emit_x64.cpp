@@ -8,10 +8,13 @@
 #include "dynarmic/backend/x64/emit_x64.h"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <iterator>
 
 #include <mcl/assert.hpp>
 #include <mcl/bit/bit_field.hpp>
+#include <mcl/bit_cast.hpp>
 #include <mcl/scope_exit.hpp>
 #include <mcl/stdint.hpp>
 #include <tsl/robin_set.h>
@@ -324,6 +327,26 @@ void EmitX64::WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub) {
         target_code_ptr = reinterpret_cast<const u8*>(site) + stub;
     }
     const s32 rel32 = static_cast<s32>(reinterpret_cast<const u8*>(target_code_ptr) - end);
+    // A jump to what starts right behind it is a nop as long, or else the host has a branch to predict there, and large programs have more
+    // of those than it keeps track of. The two forms take each other's place in one store as well.
+    const u64 opcode = reinterpret_cast<u64>(site) - 1;
+    const u8 first = *reinterpret_cast<const u8*>(opcode);
+    if ((first == 0xE9 || first == kNop5[0]) && IsWithin8(opcode)) {
+        u64* const word = reinterpret_cast<u64*>(opcode & ~u64(7));
+        const u64 old = __atomic_load_n(word, __ATOMIC_RELAXED);
+        std::array<u8, 8> bytes = mcl::bit_cast<std::array<u8, 8>>(old);
+        u8* const instruction = bytes.data() + (opcode & 7);
+        if (rel32 == 0) {
+            std::memcpy(instruction, kNop5.data(), 5);
+        } else {
+            instruction[0] = 0xE9;
+            std::memcpy(instruction + 1, &rel32, 4);
+        }
+        if (const u64 now = mcl::bit_cast<u64>(bytes); now != old) {
+            __atomic_store_n(word, now, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     s32* const at = reinterpret_cast<s32*>(reinterpret_cast<u64>(site));
     ASSERT((reinterpret_cast<u64>(at) & 7) <= 4);  // within 8 aligned bytes: the store is atomic
     if (__atomic_load_n(at, __ATOMIC_RELAXED) != rel32) {  // no store when unchanged: an image's page stays shared

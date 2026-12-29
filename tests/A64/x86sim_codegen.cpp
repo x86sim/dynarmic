@@ -731,6 +731,58 @@ TEST_CASE("x86Sim: the image has each of its blocks, on any page, and no others"
     }
 }
 
+// What a call returns to comes right behind it in the image, but has a jump of its own to it (A64EmitX64::JoinFinalJump): the blocks before
+// one that is translated again, as its access faulted eight times, are not.
+TEST_CASE("x86Sim: a block of the image that is translated again leaves those before it alone", "[a64][x86sim]") {
+    static constexpr u32 kCallee = 32;
+    const std::vector<u32> starts{0, 2, 3, 4, 5, 6, 7, kCallee};
+    const std::string file = "x86sim_codegen_again." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    const u64 lo = kCode, hi = kCode + 64 * 4;
+    const auto start = [&](Phone& phone) {
+        phone.env.code.assign(64, kSvc);
+        phone.env.code[0] = 0xAA1E03F3;  // mov x19, x30
+        for (u32 w = 1; w < 7; w++) {
+            phone.env.code[w] = 0x94000000 | (kCallee - w);  // bl
+        }
+        phone.env.code[7] = 0xF9400022;  // ldr x2, [x1]
+        phone.env.code[8] = 0xD65F0260;  // ret x19
+        phone.env.code[kCallee] = 0x91000400;  // add x0, x0, #1
+        phone.env.code[kCallee + 1] = 0xD65F03C0;
+        phone.Start();
+    };
+    {
+        Phone builder;
+        start(builder);
+        for (const u32 w : starts) {
+            builder.jit->Pretranslate(kCode + w * 4);
+        }
+        REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) != 0);
+    }
+    Phone phone;
+    start(phone);
+    REQUIRE(A64::Jit::LoadPersistentCache(*phone.shared, file, uuid.data(), 1, lo, hi, true) == starts.size());
+    std::remove(file.c_str());
+    for (u64 run = 1; run <= 12; run++) {
+        CAPTURE(run);
+        phone.jit->SetRegister(0, 0);
+        phone.jit->SetRegister(1, 0x100000);
+        phone.jit->SetRegister(30, hi - 4);
+        phone.Run(kCode);
+        CHECK(phone.jit->GetRegister(0) == 6);
+        CHECK(phone.jit->GetRegister(2) == Env::At(0x100000));
+    }
+    std::vector<u64> live;
+    for (const u64 d : A64::Jit::GetDynamicDescriptors(*phone.shared, lo, hi)) {
+        live.push_back(((d & ((u64{1} << 56) - 1)) - kCode) / 4);
+    }
+    CHECK(std::count(live.begin(), live.end(), 7) == 1);
+    for (const u32 w : {0, 2, 3, 4, 5, 6}) {
+        CAPTURE(w);
+        CHECK(std::count(live.begin(), live.end(), w) == 0);
+    }
+}
+
 // A loop has other guest registers in host registers than the code around it (LoopMap). Each access faults: its callback has to see
 // them all, and after eight the loop is translated again without.
 TEST_CASE("x86Sim: a loop with a register map of its own, in which every access faults", "[a64][x86sim]") {
