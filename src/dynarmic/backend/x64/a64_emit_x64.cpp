@@ -3690,6 +3690,8 @@ static bool NeedsZerosAbove(const IR::Block& block, const IR::Inst* value) {
             switch (it->GetOpcode()) {
             case IR::Opcode::VectorGetElement32:
             case IR::Opcode::VectorGetElement64:
+            case IR::Opcode::VectorBroadcastElement32:
+            case IR::Opcode::VectorBroadcastElement64:
                 if (it->GetArg(1).GetU8() == 0) {
                     break;
                 }
