@@ -2196,12 +2196,9 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         *slot = old_val - old_base + new_base;
     }
     // Restore fastmem fault→fallback map; rebind callbacks to this process's prelude trampolines.
-    // Also rewrite the deferred abort stub's `call rel32` (E8) so the TBI/high-bits slow path
-    // hits the live trampoline even if prelude near/far layout drifted within the same size.
     const u64 new_begin = reinterpret_cast<u64>(begin);
     fastmem_patch_info.clear();
     size_t fm_bound = 0;
-    size_t fm_call_patched = 0;
     size_t fm_outside = 0;  // sites not in the static table (the .idx alone is then incomplete)
     for (const auto& fm : fm_entries) {
         if (fm.fault_off < 0 || static_cast<u64>(fm.fault_off) >= hdr.code_size) {
@@ -2231,35 +2228,20 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             fm_outside++;
         }
         fm_bound++;
-        // Abort stub shape: call wrapped_fn; <resume>. Patch E8 rel32 immediately before resume.
-        // x86Sim RAM 3: only for a site with an out-of-line stub. An unchecked site (no stub) resumes right after its
-        // own load/store, so the 5 bytes before resume are that instruction (a 0xE8 there is e.g. the disp8 of
-        // [rax-0x18]): never patch inside it. A stub lies after the block body: resume - fault > 15 (the longest x86
-        // instruction), and the old call target is a fallback in the prelude.
-        const u64 prelude_begin = reinterpret_cast<u64>(code.getCode());
-        if (fm.resume_off >= 5 && fm.resume_off - fm.fault_off > 15) {
-            u8* call_site = begin + static_cast<size_t>(fm.resume_off) - 5;
-            s32 old_rel;
-            std::memcpy(&old_rel, call_site + 1, sizeof(old_rel));
-            // rel32 moves with the code: the prelude sits right before begin in both processes
-            const u64 old_target = static_cast<u64>(static_cast<s64>(reinterpret_cast<u64>(call_site) + 5) + old_rel);
-            const bool to_prelude = old_target >= prelude_begin && old_target < new_begin;
-            if (call_site[0] == 0xE8 && to_prelude) {
-                if (!lazy) {
-                    MakeFallback(reinterpret_cast<u64>(fn));  // (in an image, whose blocks are not translated again for their faults, no such call is reached)
-                }
-                const u64 next = reinterpret_cast<u64>(call_site) + 5;
-                const s32 rel = static_cast<s32>(static_cast<s64>(reinterpret_cast<u64>(fn) - next));
-                if (std::memcmp(call_site + 1, &rel, sizeof(rel)) != 0) {  // no write (page copy) when unchanged
-                    std::memcpy(call_site + 1, &rel, sizeof(rel));
-                    fm_call_patched++;
-                }
+        // An access with a check of its address (checked_blocks) calls the fallback itself, right before where a fault goes on. Only a
+        // process's own translations have some. (Such code, like all that goes to the prelude, holds as the prelude's size matches.)
+        if (!lazy && fm.resume_off >= 5) {
+            const u8* const call = begin + static_cast<size_t>(fm.resume_off) - 5;
+            s32 rel;
+            std::memcpy(&rel, call + 1, sizeof(rel));
+            if (call[0] == 0xE8 && reinterpret_cast<u64>(call) + 5 + static_cast<u64>(static_cast<s64>(rel)) == reinterpret_cast<u64>(fn)) {
+                MakeFallback(reinterpret_cast<u64>(fn));
             }
         }
     }
     if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
-        std::fprintf(stderr, "a64jitcache: rebound %zu/%zu fastmem sites (abort-call patched %zu)\n",
-                     fm_bound, fm_entries.size(), fm_call_patched);
+        std::fprintf(stderr, "a64jitcache: rebound %zu/%zu fastmem sites\n",
+                     fm_bound, fm_entries.size());
     }
     code.SetCodePtr(begin + hdr.code_size);
     code.ResetCold();
@@ -2405,8 +2387,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         code.DisableWriting();
     }
     if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
-        std::fprintf(stderr, "a64jitcache: %zu link sites, %zu target blocks linked, %s, fm calls patched %zu\n", links.size(),
-                     linked, mapped ? "mapped" : "copied", fm_call_patched);
+        std::fprintf(stderr, "a64jitcache: %zu link sites, %zu target blocks linked, %s\n", links.size(),
+                     linked, mapped ? "mapped" : "copied");
     }
     // First process with this layout: write the relocated, linked code for the next ones (ASLR off only; with ASLR
     // every process has its own layout), then map it over our private copy so this process shares it too.
