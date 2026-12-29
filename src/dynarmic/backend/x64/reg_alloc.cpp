@@ -593,6 +593,16 @@ std::optional<std::pair<Xbyak::Reg64, s32>> RegAlloc::UseNearConstant(u64 value)
 
 HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations) {
     if (use_value.IsImmediate()) {
+        if (desired_locations.data() == gpr_order.data()) {
+            const auto held = std::find(constants.begin(), constants.end(), std::optional{use_value.GetImmediateAsU64()});
+            if (held != constants.end()) {
+                const auto loc = static_cast<HostLoc>(held - constants.begin());
+                if (!std::as_const(*this).LocInfo(loc).IsScratch()) {
+                    LocInfo(loc).ReadLock();
+                    return loc;
+                }
+            }
+        }
         const HostLoc loc = LoadImmediate(use_value, ScratchImpl(desired_locations));
         if (HostLocIsGPR(loc)) {
             constants[static_cast<size_t>(loc)] = use_value.GetImmediateAsU64();
