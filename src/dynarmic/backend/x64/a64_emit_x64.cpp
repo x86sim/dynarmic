@@ -1147,7 +1147,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // key on load (not absolute prelude addr). Sites in HostCall gaps are dropped with the scrub.
     std::unordered_map<u64, FastmemPersist> cb_to_key;
     auto index_fb = [&](u8 kind, const auto& map) {
-        for (const auto& [tup, fn] : map) {
+        map.ForEach([&](const FallbackMap::Key& tup, FallbackMap::Function fn) {
             FastmemPersist k{};
             k.kind = kind;
             k.ordered = static_cast<u8>(std::get<0>(tup));
@@ -1155,7 +1155,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             k.vaddr_idx = static_cast<u8>(std::get<2>(tup));
             k.value_idx = static_cast<u8>(std::get<3>(tup));
             cb_to_key.emplace(reinterpret_cast<u64>(fn), k);
-        }
+        });
     };
     index_fb(0, read_fallbacks);
     index_fb(1, write_fallbacks);
@@ -1789,9 +1789,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         mix(cache_hi);
         for (const auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
             u64 x = 0;
-            for (const auto& [k, fn] : *m) {
-                x += reinterpret_cast<u64>(fn) * 0x9E3779B97F4A7C15ull;
-            }
+            m->ForEach([&](const FallbackMap::Key&, FallbackMap::Function fn) { x += reinterpret_cast<u64>(fn) * 0x9E3779B97F4A7C15ull; });
             mix(x);
         }
         char hex[24];
@@ -1968,15 +1966,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         const auto key = std::make_tuple(fm.ordered != 0, static_cast<size_t>(fm.bitsize),
                                          static_cast<int>(fm.vaddr_idx), static_cast<int>(fm.value_idx));
         void (*fn)() = nullptr;
-        if (fm.kind == 0) {
-            const auto it = read_fallbacks.find(key);
-            if (it != read_fallbacks.end()) fn = it->second;
-        } else if (fm.kind == 1) {
-            const auto it = write_fallbacks.find(key);
-            if (it != write_fallbacks.end()) fn = it->second;
-        } else if (fm.kind == 2) {
-            const auto it = exclusive_write_fallbacks.find(key);
-            if (it != exclusive_write_fallbacks.end()) fn = it->second;
+        if (fm.kind <= 2) {
+            fn = (fm.kind == 0 ? read_fallbacks : fm.kind == 1 ? write_fallbacks : exclusive_write_fallbacks).At(key);
         }
         if (!fn) {
             continue;
@@ -3108,6 +3099,16 @@ void A64EmitX64::EmitA64GetQ(A64EmitContext& ctx, IR::Inst* inst) {
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    if (inst->UseCount() == 1 && code.HasHostFeature(HostFeature::AVX)) {
+        const auto next = std::next(IR::Block::iterator{*inst});
+        const IR::Opcode op = next == ctx.block.end() ? IR::Opcode::Void : next->GetOpcode();
+        if ((op == IR::Opcode::VectorGetElement32 || op == IR::Opcode::VectorGetElement64) && next->GetArg(0).GetInst() == inst && next->GetArg(1).GetU8() == 0) {
+            op == IR::Opcode::VectorGetElement32 ? code.vmovd(result, dword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)]) : code.vmovq(result, qword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)]);
+            ctx.reg_alloc.DefineValue(inst, result);
+            ctx.upper_zero.push_back(inst);
+            return;
+        }
+    }
     code.movaps(result, addr);
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -3238,7 +3239,10 @@ void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseScratchXmm(args[1]);
-    code.movq(to_store, to_store);  // TODO: Remove when able
+    const bool has_zeros = !inst->GetArg(1).IsImmediate() && inst->GetArg(1).GetInst()->GetOpcode() == IR::Opcode::VectorZeroUpper;  // as TranslatorVisitor::V makes them
+    if (!has_zeros) {
+        code.movq(to_store, to_store);
+    }
     code.movaps(addr, to_store);
 }
 
@@ -3668,6 +3672,8 @@ std::pair<const u8*, const u8*> A64EmitX64::ColdCode(const u8* link_stub) {
             p += 2;
         } else if ((w & 0xFFFF) == 0xB848) {  // mov rax, imm64
             p += 10;
+        } else if (w == 0x478949) {  // mov [r15 + disp8], rax
+            p += 4;
         } else if (w == 0xC0C748 || w == 0x878949 || w == 0x058D48) {  // mov rax, simm32; mov [r15 + disp32], rax; lea rax, [rip + disp32]
             p += 7;
         } else {

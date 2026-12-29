@@ -1745,6 +1745,9 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if ((ctx.IsZeroExtended32(inst->GetArg(0)) || inst == ctx.tested_word) && !args[0].IsInXmm()) {
         // x86Sim: already zero-extended: the same register, or a 32-bit load (what is above it in memory is not part of it)
@@ -1762,7 +1765,33 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool word = ctx.ComputedAtUse(inst->GetArg(0));  // ZeroExtendWordToLong
+    const IR::Inst* const of = word ? inst->GetArg(0).GetInst() : inst;
+    auto args = ctx.reg_alloc.GetArgumentInfo(word ? inst->GetArg(0).GetInst() : inst);
+    if (args[0].IsImmediate()) {
+        ctx.reg_alloc.DefineValue(inst, ctx.reg_alloc.UseScratchXmm(args[0]));  // of 16 bytes
+        return;
+    }
+    if (args[0].IsInXmm() && ctx.IsUpperZero(of->GetArg(0))) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);
+        return;
+    }
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        if (args[0].IsInXmm()) {
+            const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+            word ? code.vinsertps(result, source, source, 0b00001110) : code.vmovq(result, source);
+            ctx.reg_alloc.DefineValue(inst, result);
+        } else if (args[0].IsInGpr()) {
+            const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+            word ? code.vmovd(result, source.cvt32()) : code.vmovq(result, source);
+            ctx.reg_alloc.DefineValue(inst, result);
+        } else {
+            ctx.reg_alloc.DefineValue(inst, ctx.reg_alloc.UseScratchXmm(args[0]));  // a load of its 32 or 64 bits
+        }
+        return;
+    }
     if (args[0].IsInGpr()) {
         const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();

@@ -81,16 +81,15 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
     int address_reg = reg;
     if (IsPinnedHost(reg)) {
         for (const auto* fallbacks : {&read_fallbacks, &write_fallbacks}) {
-            for (const auto& [key, fn] : *fallbacks) {
-                if (mcl::bit_cast<u64>(fn) == fc.call_rip) {
+            fallbacks->ForEach([&](const auto& key, auto fn) {
+                if (address_reg == reg && mcl::bit_cast<u64>(fn) == fc.call_rip) {
                     const auto [ordered, bitsize, vaddr_idx, value_idx] = key;
                     for (address_reg = 0; address_reg == 4 || address_reg == value_idx || IsPinnedHost(address_reg);) {
                         address_reg++;
                     }
-                    fc.call_rip = mcl::bit_cast<u64>(fallbacks->at(std::make_tuple(ordered, bitsize, address_reg, value_idx)));
-                    break;
+                    fc.call_rip = mcl::bit_cast<u64>(fallbacks->At(std::make_tuple(ordered, bitsize, address_reg, value_idx)));
                 }
-            }
+            });
             if (address_reg != reg) {
                 break;
             }
@@ -149,6 +148,17 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     const s32 disp = near ? near->second : ctx.FoldedDisp(inst->GetArg(1));
     const Xbyak::Reg64 vaddr = sum ? sum->base : near ? near->first : ctx.reg_alloc.UseGpr(args[1]);
     ctx.reg_alloc.result_hint = result_hint;
+    const bool to_xmm = (bitsize == 32 || bitsize == 64) && std::find(ctx.xmm_loads.begin(), ctx.xmm_loads.end(), inst) != ctx.xmm_loads.end();
+    if (to_xmm) {
+        const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm();
+        const u64 at = code.getCurr<u64>();
+        const Xbyak::RegExp from = sum ? sum->address : vaddr + disp;
+        bitsize == 32 ? code.vmovd(value, dword[from]) : code.vmovq(value, qword[from]);
+        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, bitsize + kInXmm, vaddr.getIdx(), value.getIdx())])});
+        ctx.reg_alloc.DefineValue(inst, value);
+        ctx.upper_zero.push_back(inst);
+        return;
+    }
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
@@ -259,6 +269,16 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             const u64 at = code.getCurr<u64>();
             code.mov(Xbyak::AddressFrame{bitsize}[sum ? sum->address : vaddr + disp], 0);
             fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(write_fallbacks[std::make_tuple(false, bitsize, vaddr.getIdx(), int{kZeroValue})])});
+            return;
+        }
+    }
+    if constexpr (bitsize == 32 || bitsize == 64) {
+        if (!ordered && ctx.folds_addresses && args[2].IsInXmm() && code.HasHostFeature(HostFeature::AVX)) {
+            const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[2]);
+            const u64 at = code.getCurr<u64>();
+            const Xbyak::RegExp to = sum ? sum->address : vaddr + disp;
+            bitsize == 32 ? code.vmovd(dword[to], value) : code.vmovq(qword[to], value);
+            fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(write_fallbacks[std::make_tuple(false, bitsize + kInXmm, vaddr.getIdx(), value.getIdx())])});
             return;
         }
     }

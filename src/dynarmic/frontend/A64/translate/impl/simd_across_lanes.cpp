@@ -114,52 +114,18 @@ bool ScalarMinMax(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Sca
 
     const size_t esize = 8 << size.ZeroExtend();
     const size_t datasize = Q ? 128 : 64;
-    const size_t elements = datasize / esize;
 
-    const auto get_element = [&](IR::U128 vec, size_t element) {
-        const auto vec_element = v.ir.VectorGetElement(esize, vec, element);
-
-        if (sign == Signedness::Signed) {
-            return v.ir.SignExtendToWord(vec_element);
+    // Each step has the smaller or larger ones of two halves in the lower half; what is above that is of no use any more.
+    IR::U128 result = v.V(datasize, Vn);
+    for (size_t half = datasize / 2; half >= esize; half /= 2) {
+        const IR::U128 other = v.ir.VectorExtract(result, result, half);
+        if (operation == ScalarMinMaxOperation::Max) {
+            result = sign == Signedness::Signed ? v.ir.VectorMaxSigned(esize, result, other) : v.ir.VectorMaxUnsigned(esize, result, other);
+        } else {
+            result = sign == Signedness::Signed ? v.ir.VectorMinSigned(esize, result, other) : v.ir.VectorMinUnsigned(esize, result, other);
         }
-
-        return v.ir.ZeroExtendToWord(vec_element);
-    };
-
-    const auto op_func = [&](const auto& a, const auto& b) {
-        switch (operation) {
-        case ScalarMinMaxOperation::Max:
-            if (sign == Signedness::Signed) {
-                return v.ir.MaxSigned(a, b);
-            }
-            return v.ir.MaxUnsigned(a, b);
-
-        case ScalarMinMaxOperation::Min:
-            if (sign == Signedness::Signed) {
-                return v.ir.MinSigned(a, b);
-            }
-            return v.ir.MinUnsigned(a, b);
-
-        default:
-            UNREACHABLE();
-        }
-    };
-
-    const IR::U128 operand = v.V(datasize, Vn);
-
-    IR::U32 value = get_element(operand, 0);
-    for (size_t i = 1; i < elements; i++) {
-        value = op_func(value, get_element(operand, i));
     }
-
-    if (size == 0b00) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantByte(value)));
-    } else if (size == 0b01) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantHalf(value)));
-    } else {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(value));
-    }
-
+    v.V(128, Vd, v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(esize, result, 0)));
     return true;
 }
 }  // Anonymous namespace

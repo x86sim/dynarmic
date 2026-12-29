@@ -542,6 +542,29 @@ void ConstantPropagation(IR::Block& block) {
         case Op::ZeroExtendHalfToWord:
             FoldZeroExtendXToWord(inst);
             break;
+        case Op::VectorGetElement32:
+        case Op::VectorGetElement64: {  // x86Sim: of a scalar that was extended to a vector: the scalar
+            const IR::Value vector = inst.GetArg(0);
+            if (vector.IsImmediate() || inst.GetArg(1).GetU8() != 0) {
+                break;
+            }
+            const IR::Inst* v = vector.GetInst();
+            while (v->GetOpcode() == Op::Identity && !v->GetArg(0).IsImmediate()) {
+                v = v->GetArg(0).GetInst();
+            }
+            if (v->GetOpcode() != Op::ZeroExtendLongToQuad) {
+                break;
+            }
+            IR::Value scalar = v->GetArg(0);
+            if (opcode == Op::VectorGetElement32) {
+                if (scalar.IsImmediate() || scalar.GetInst()->GetOpcode() != Op::ZeroExtendWordToLong) {
+                    break;
+                }
+                scalar = scalar.GetInst()->GetArg(0);
+            }
+            inst.ReplaceUsesWith(scalar);
+            break;
+        }
         case Op::ZeroExtendByteToLong:
         case Op::ZeroExtendHalfToLong:
         case Op::ZeroExtendWordToLong:

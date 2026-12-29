@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 
 #include <array>
@@ -14,8 +15,6 @@
 #include <optional>
 #include <tuple>
 #include <vector>
-
-#include <boost/container/flat_map.hpp>
 
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
@@ -250,9 +249,34 @@ protected:
     void (*memory_exclusive_write_128)();
     void GenMemory128Accessors();
 
-    // x86Sim Load 1: flat (sorted vector) maps: ~2K fallbacks each, built once per process and only looked up; as
-    // std::map they were ~390 KB of 64-byte nodes in every process's heap (same keys, same sorted iteration order).
-    using FallbackMap = boost::container::flat_map<std::tuple<bool, size_t, int, int>, void (*)()>;
+    // The fallback of each kind of access: ordered or not, its bits (kInXmm added), and the registers of its address and value. An
+    // array: every process fills it as it starts, and a sorted map made room for each of ~2,000 entries in the middle of the others.
+    class FallbackMap {
+    public:
+        using Key = std::tuple<bool, size_t, int, int>;
+        using Function = void (*)();
+        Function& operator[](const Key& key) { return functions[Index(key)]; }
+        Function At(const Key& key) const { return functions[Index(key)]; }
+        /// f(key, function) for all there are, in the order of the keys
+        template<typename F>
+        void ForEach(F f) const {
+            for (size_t i = 0; i < functions.size(); i++) {
+                if (functions[i]) {
+                    f(Key{i / (kBits.size() * 256) != 0, kBits[i / 256 % kBits.size()], static_cast<int>(i / 16 % 16), static_cast<int>(i % 16)}, functions[i]);
+                }
+            }
+        }
+
+    private:
+        static constexpr std::array<size_t, 7> kBits{8, 16, 32, 33, 64, 65, 128};
+        static size_t Index(const Key& key) {
+            const auto [ordered, bits, address, value] = key;
+            const size_t b = static_cast<size_t>(std::find(kBits.begin(), kBits.end(), bits) - kBits.begin());
+            ASSERT(b < kBits.size() && static_cast<unsigned>(address) < 16 && static_cast<unsigned>(value) < 16);
+            return ((ordered * kBits.size() + b) * 16 + static_cast<size_t>(address)) * 16 + static_cast<size_t>(value);
+        }
+        std::array<Function, 2 * kBits.size() * 256> functions{};
+    };
     FallbackMap read_fallbacks;
     FallbackMap write_fallbacks;
     FallbackMap exclusive_write_fallbacks;

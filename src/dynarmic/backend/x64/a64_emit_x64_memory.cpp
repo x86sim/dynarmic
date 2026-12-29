@@ -166,6 +166,32 @@ void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
                 ctx.computed_at_use.push_back(inst.GetArg(0).GetInst());
             }
             break;
+        case IR::Opcode::ZeroExtendLongToQuad: {  // of a U32 in an XMM register
+            const IR::Value v = inst.GetArg(0);
+            if (computes(0, IR::Opcode::ZeroExtendWordToLong) && before == v.GetInst() && code.HasHostFeature(HostFeature::AVX) && !v.GetInst()->GetArg(0).IsImmediate()) {
+                ctx.computed_at_use.push_back(v.GetInst());
+            }
+            break;
+        }
+        case IR::Opcode::VectorAnd:
+        case IR::Opcode::VectorOr:
+        case IR::Opcode::VectorEor:
+        case IR::Opcode::VectorAdd8:
+        case IR::Opcode::VectorAdd16:
+        case IR::Opcode::VectorAdd32:
+        case IR::Opcode::VectorAdd64:
+        case IR::Opcode::VectorEqual8:
+        case IR::Opcode::VectorEqual16:
+        case IR::Opcode::VectorEqual32:
+        case IR::Opcode::VectorEqual64:
+            for (const size_t i : {1, 0}) {
+                const IR::Value v = inst.GetArg(i);
+                if (code.HasHostFeature(HostFeature::AVX) && !v.IsImmediate() && v.GetInst()->GetOpcode() == IR::Opcode::VectorBroadcast64 && v.GetInst()->UseCount() == 1 && v.GetInst()->GetArg(0).IsImmediate()) {
+                    ctx.computed_at_use.push_back(v.GetInst());
+                    break;
+                }
+            }
+            break;
         case IR::Opcode::A64SetPC:  // of a guarded link (A64StubLinkPass): the IsZero before it only sets the flag
             if (OnlyBeforeCheckBit(ctx, &inst)) {
                 const IR::Value bit = ctx.block.back().GetArg(0);
@@ -289,6 +315,15 @@ void A64EmitX64::FindPairMoves(A64EmitContext& ctx) {
             split(it);
             before.reset();
             break;
+        case IR::Opcode::ZeroExtendLongToQuad: {
+            const IR::Value v = it->GetArg(0);
+            const IR::Inst* const load = v.IsImmediate() ? nullptr : ctx.ComputedAtUse(v) ? v.GetInst()->GetArg(0).GetInst() : v.GetInst();
+            if (load && load->UseCount() == 1 && load->GetOpcode() == (ctx.ComputedAtUse(v) ? IR::Opcode::A64ReadMemory32 : IR::Opcode::A64ReadMemory64) && !IsOrdered(load->GetArg(2).GetAccType())) {
+                ctx.xmm_loads.push_back(load);
+            }
+            before.reset();
+            break;
+        }
         default:
             before.reset();
             break;
@@ -499,14 +534,6 @@ void A64EmitX64::GenFoldedFixups() {
 }
 
 void A64EmitX64::GenFastmemFallbacks() {
-    for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
-        m->reserve(2048);
-    }
-    SCOPE_EXIT {
-        for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
-            m->shrink_to_fit();
-        }
-    };
     // A thunk is mostly the save and restore of the caller-saved registers: ~50 of its ~60 instructions, position
     // independent, a few variants for ~6,000 thunks in every process. Each is encoded once and copied after that.
     std::map<std::pair<bool, std::optional<HostLoc>>, std::vector<u8>> sequences;
@@ -619,6 +646,34 @@ void A64EmitX64::GenFastmemFallbacks() {
                 restore_except(HostLoc::RAX);
                 code.ret();
                 PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
+
+                for (const size_t bitsize : {size_t{32}, size_t{64}}) {
+                    if (ordered || !code.HasHostFeature(HostFeature::AVX)) {
+                        break;
+                    }
+                    const size_t callback = bitsize == 32 ? 2 : 3;
+                    code.align();
+                    read_fallbacks[std::make_tuple(false, bitsize + kInXmm, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    save_except(HostLocXmmIdx(value_idx));
+                    if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                    }
+                    read_callbacks[callback].second.EmitCall(code);
+                    bitsize == 32 ? code.vmovd(Xbyak::Xmm{value_idx}, code.ABI_RETURN.cvt32()) : code.vmovq(Xbyak::Xmm{value_idx}, code.ABI_RETURN);
+                    restore_except(HostLocXmmIdx(value_idx));
+                    code.ret();
+
+                    code.align();
+                    write_fallbacks[std::make_tuple(false, bitsize + kInXmm, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    save_all();
+                    if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                    }
+                    bitsize == 32 ? code.vmovd(code.ABI_PARAM3.cvt32(), Xbyak::Xmm{value_idx}) : code.vmovq(code.ABI_PARAM3, Xbyak::Xmm{value_idx});
+                    write_callbacks[callback].second.EmitCall(code);
+                    restore_all();
+                    code.ret();
+                }
 
                 if (value_idx == kZeroValue && !ordered) {
                     for (const auto& [bitsize, callback] : write_callbacks) {

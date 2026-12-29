@@ -380,6 +380,17 @@ void EmitTwoOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
+/// The two forms of an instruction: that with two operands, and that of AVX with three
+template<typename Legacy, typename Vex>
+struct LegacyAndVex {
+    Legacy legacy;
+    Vex vex;
+};
+template<typename T>
+constexpr bool is_legacy_and_vex = false;
+template<typename Legacy, typename Vex>
+constexpr bool is_legacy_and_vex<LegacyAndVex<Legacy, Vex>> = true;
+
 enum class CheckInputNaN {
     Yes,
     No,
@@ -396,9 +407,9 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
         const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseScratchXmm(args[0]);
         const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(args[1]);
 
-        if constexpr (std::is_member_function_pointer_v<Function>) {
+        if constexpr (is_legacy_and_vex<Function>) {
             MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
-                (code.*fn)(xmm_a, xmm_b);
+                (code.*fn.legacy)(xmm_a, xmm_b);
             });
         } else {
             MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
@@ -419,7 +430,10 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
     const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(args[1]);
     const Xbyak::Xmm nan_mask = ctx.reg_alloc.ScratchXmm();
 
-    code.movaps(result, xmm_a);
+    const bool vex = is_legacy_and_vex<Function> && code.HasHostFeature(HostFeature::AVX);
+    if (!vex) {
+        code.movaps(result, xmm_a);
+    }
 
     if (check_input_nan == CheckInputNaN::Yes) {
         if (code.HasHostFeature(HostFeature::AVX)) {
@@ -430,8 +444,8 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
         }
     }
 
-    if constexpr (std::is_member_function_pointer_v<Function>) {
-        (code.*fn)(result, xmm_b);
+    if constexpr (is_legacy_and_vex<Function>) {
+        vex ? (code.*fn.vex)(result, xmm_a, xmm_b) : (code.*fn.legacy)(result, xmm_b);
     } else {
         fn(result, xmm_b);
     }
@@ -1005,19 +1019,19 @@ void EmitX64::EmitFPVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorAdd32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::addps, &Xbyak::CodeGenerator::vaddps});
 }
 
 void EmitX64::EmitFPVectorAdd64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::addpd, &Xbyak::CodeGenerator::vaddpd});
 }
 
 void EmitX64::EmitFPVectorDiv32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::divps, &Xbyak::CodeGenerator::vdivps});
 }
 
 void EmitX64::EmitFPVectorDiv64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::divpd, &Xbyak::CodeGenerator::vdivpd});
 }
 
 void EmitX64::EmitFPVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
@@ -1670,11 +1684,11 @@ void EmitX64::EmitFPVectorMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorMul32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::mulps, &Xbyak::CodeGenerator::vmulps});
 }
 
 void EmitX64::EmitFPVectorMul64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::mulpd, &Xbyak::CodeGenerator::vmulpd});
 }
 
 template<typename FPT, bool needs_rounding_correction, bool needs_nan_correction>
@@ -2077,11 +2091,11 @@ void EmitX64::EmitFPVectorNeg64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorPairedAdd32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, PairedIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::haddps);
+    EmitThreeOpVectorOperation<32, PairedIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::haddps, &Xbyak::CodeGenerator::vhaddps});
 }
 
 void EmitX64::EmitFPVectorPairedAdd64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, PairedIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::haddpd);
+    EmitThreeOpVectorOperation<64, PairedIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::haddpd, &Xbyak::CodeGenerator::vhaddpd});
 }
 
 void EmitX64::EmitFPVectorPairedAddLower32(EmitContext& ctx, IR::Inst* inst) {
@@ -2517,11 +2531,11 @@ void EmitX64::EmitFPVectorSqrt64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorSub32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subps);
+    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::subps, &Xbyak::CodeGenerator::vsubps});
 }
 
 void EmitX64::EmitFPVectorSub64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subpd);
+    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, LegacyAndVex{&Xbyak::CodeGenerator::subpd, &Xbyak::CodeGenerator::vsubpd});
 }
 
 void EmitX64::EmitFPVectorToHalf32(EmitContext& ctx, IR::Inst* inst) {

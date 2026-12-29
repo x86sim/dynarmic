@@ -40,6 +40,7 @@
 #include <csignal>
 #include <pthread.h>
 #include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <sys/time.h>
@@ -717,6 +718,7 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    prctl(PR_SET_DUMPABLE, 0);  // a case may crash: no core dump of each
     if (argc >= 5 && std::string(argv[1]) == "bench") {
         return Bench(argv[2], std::strtoull(argv[3], nullptr, 0), std::strtoull(argv[4], nullptr, 0), argc >= 6 ? std::strtoull(argv[5], nullptr, 0) : 100000);
     }

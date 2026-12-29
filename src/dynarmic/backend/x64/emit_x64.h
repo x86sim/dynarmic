@@ -125,6 +125,11 @@ struct EmitContext {
     bool ComputedAtUse(const IR::Value& v) const {
         return !computed_at_use.empty() && !v.IsImmediate() && std::find(computed_at_use.begin(), computed_at_use.end(), v.GetInst()) != computed_at_use.end();
     }
+    /// x86Sim: values in an XMM register that has zeros above them (a U32's or U64's, or the low element that a U128 was loaded for)
+    std::vector<const IR::Inst*> upper_zero;
+    bool IsUpperZero(const IR::Value& v) const { return !v.IsImmediate() && std::find(upper_zero.begin(), upper_zero.end(), v.GetInst()) != upper_zero.end(); }
+    /// x86Sim: loads of 32 or 64 bits that go straight to an XMM register, as all that uses them is the extension to a vector
+    std::vector<const IR::Inst*> xmm_loads;
     /// Whether the accesses of the block may have an address of several parts (the condition of FoldAddresses)
     bool folds_addresses = false;
     struct Sum {
