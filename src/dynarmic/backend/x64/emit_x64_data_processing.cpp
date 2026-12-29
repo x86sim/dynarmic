@@ -137,6 +137,14 @@ static bool EmitCheckBitFlagOnly(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
         ctx.reg_alloc.DefineUnread(inst);
         return true;
     }
+    if (test_bit && ctx.reg_alloc.IsStored(args[0])) {
+        const u8 bit = args[1].GetImmediateU8();
+        OpArg value = ctx.reg_alloc.UseOpArg(args[0]);
+        value.setBit(bit < 32 ? 32 : 64);
+        code.bt(*value, bit);
+        ctx.reg_alloc.DefineUnread(inst);
+        return true;
+    }
     if (!test_bit && result_flags) {  // the instruction that made it has set them
         ctx.reg_alloc.DefineUnread(inst);
         return true;
@@ -1774,7 +1782,7 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if ((ctx.IsZeroExtended32(inst->GetArg(0)) || inst == ctx.tested_word) && !args[0].IsInXmm()) {
         // x86Sim: already zero-extended: the same register, or a 32-bit load (what is above it in memory is not part of it)
-        if (args[0].IsInGpr()) {
+        if (args[0].IsInGpr() || (inst == ctx.tested_word && ctx.reg_alloc.IsStored(args[0]))) {
             ctx.reg_alloc.DefineValue(inst, args[0]);
         } else {
             ctx.reg_alloc.DefineValue(inst, ctx.reg_alloc.UseScratchGpr(args[0]));
@@ -1801,7 +1809,10 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
         return;
     }
     if (code.HasHostFeature(HostFeature::AVX)) {
-        if (args[0].IsInXmm()) {
+        if (const auto alone = ctx.reg_alloc.XmmWithin(args[0], word ? 32 : 64)) {  // zeros above it are as good for all that is there
+            word ? code.vinsertps(*alone, *alone, *alone, 0b00001110) : code.vmovq(*alone, *alone);
+            ctx.reg_alloc.DefineValue(inst, args[0]);
+        } else if (args[0].IsInXmm()) {
             const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
             const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
             word ? code.vinsertps(result, source, source, 0b00001110) : code.vmovq(result, source);

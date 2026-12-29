@@ -114,6 +114,30 @@ private:
     }
 };
 
+// Has nan_handler make ARM's result: xmms are that and the operands
+template<size_t nregs, typename NaNHandler>
+void CallNaNHandler(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled, const std::array<Xbyak::Xmm, nregs>& xmms, NaNHandler nan_handler) {
+    const Xbyak::Xmm result = xmms[0];
+
+    code.sub(rsp, 8);
+    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+
+    const size_t stack_space = xmms.size() * 16;
+    code.sub(rsp, static_cast<u32>(stack_space + ABI_SHADOW_SPACE));
+    for (size_t i = 0; i < xmms.size(); ++i) {
+        code.movaps(xword[rsp + ABI_SHADOW_SPACE + i * 16], xmms[i]);
+    }
+    code.lea(code.ABI_PARAM1, ptr[rsp + ABI_SHADOW_SPACE + 0 * 16]);
+    code.mov(code.ABI_PARAM2, ctx.FPCR(fpcr_controlled).Value());
+
+    code.CallFunction(nan_handler);
+
+    code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 0 * 16]);
+    code.add(rsp, static_cast<u32>(stack_space + ABI_SHADOW_SPACE));
+    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+    code.add(rsp, 8);
+}
+
 template<size_t fsize, size_t nargs, typename NaNHandler>
 void HandleNaNs(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled, std::array<Xbyak::Xmm, nargs + 1> xmms, const Xbyak::Xmm& nan_mask, NaNHandler nan_handler) {
     static_assert(fsize == 32 || fsize == 64, "fsize must be either 32 or 64");
@@ -134,25 +158,7 @@ void HandleNaNs(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled, std::
     ctx.deferred_emits.emplace_back([=, &code, &ctx] {
         code.L(*nan);
 
-        const Xbyak::Xmm result = xmms[0];
-
-        code.sub(rsp, 8);
-        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
-
-        const size_t stack_space = xmms.size() * 16;
-        code.sub(rsp, static_cast<u32>(stack_space + ABI_SHADOW_SPACE));
-        for (size_t i = 0; i < xmms.size(); ++i) {
-            code.movaps(xword[rsp + ABI_SHADOW_SPACE + i * 16], xmms[i]);
-        }
-        code.lea(code.ABI_PARAM1, ptr[rsp + ABI_SHADOW_SPACE + 0 * 16]);
-        code.mov(code.ABI_PARAM2, ctx.FPCR(fpcr_controlled).Value());
-
-        code.CallFunction(nan_handler);
-
-        code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 0 * 16]);
-        code.add(rsp, static_cast<u32>(stack_space + ABI_SHADOW_SPACE));
-        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
-        code.add(rsp, 8);
+        CallNaNHandler(code, ctx, fpcr_controlled, xmms, nan_handler);
         code.jmp(*end, code.T_NEAR);
     });
 }
@@ -396,9 +402,86 @@ enum class CheckInputNaN {
     No,
 };
 
+using VexThreeOp = void (Xbyak::CodeGenerator::*)(const Xbyak::Xmm&, const Xbyak::Operand&, const Xbyak::Operand&);
+
+struct VectorStep {
+    VexThreeOp op;
+    Xbyak::Xmm result, op1, op2;
+};
+
+// add, sub, mul, div of vectors, after those that only compute its operands (A64EmitX64::FindComputedAtUse): see EmitScalarSteps
+Xbyak::Xmm EmitVectorSteps(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, std::vector<VectorStep>& steps) {
+    const std::array<bool, 2> computed{ctx.ComputedAtUse(inst->GetArg(0)), ctx.ComputedAtUse(inst->GetArg(1))};
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst, computed[0] ? std::optional<size_t>{0} : std::nullopt, computed[1] ? std::optional<size_t>{1} : std::nullopt);
+    const auto hint = std::exchange(ctx.reg_alloc.result_hint, std::nullopt);
+    std::array<Xbyak::Xmm, 2> op;
+    for (const size_t i : {0, 1}) {
+        op[i] = computed[i] ? EmitVectorSteps(code, ctx, inst->GetArg(i).GetInst(), steps) : ctx.reg_alloc.UseXmm(args[i]);
+    }
+    ctx.reg_alloc.result_hint = hint;
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const VexThreeOp vex = [&]() -> VexThreeOp {
+        using G = Xbyak::CodeGenerator;
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::FPVectorAdd32: return &G::vaddps;
+        case IR::Opcode::FPVectorAdd64: return &G::vaddpd;
+        case IR::Opcode::FPVectorSub32: return &G::vsubps;
+        case IR::Opcode::FPVectorSub64: return &G::vsubpd;
+        case IR::Opcode::FPVectorMul32: return &G::vmulps;
+        case IR::Opcode::FPVectorMul64: return &G::vmulpd;
+        case IR::Opcode::FPVectorDiv32: return &G::vdivps;
+        case IR::Opcode::FPVectorDiv64: return &G::vdivpd;
+        default: UNREACHABLE();
+        }
+    }();
+    (code.*vex)(result, op[0], op[1]);
+    steps.push_back({vex, result, op[0], op[1]});
+    return result;
+}
+
+template<size_t fsize>
+void EmitJoinedVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    std::vector<VectorStep> steps;
+    const Xbyak::Xmm result = EmitVectorSteps(code, ctx, inst, steps);
+    const Xbyak::Xmm nan_mask = xmm0;
+    SharedLabel end = GenSharedLabel(), nan = GenSharedLabel();
+    const auto test = [&code, nan_mask](const Xbyak::Xmm& value) {
+        FCODE(vcmpunordp)(nan_mask, value, value);
+        code.vptest(nan_mask, nan_mask);
+    };
+    test(result);
+    code.jnz(*nan, code.T_NEAR);
+    code.L(*end);
+    ctx.deferred_emits.emplace_back([=, steps = std::move(steps), &code, &ctx] {
+        code.L(*nan);
+        for (const auto& step : steps) {
+            Xbyak::Label done;
+            if (steps.size() > 1) {
+                (code.*step.op)(step.result, step.op1, step.op2);
+                test(step.result);
+                code.jz(done, code.T_NEAR);
+            }
+            CallNaNHandler<3>(code, ctx, true, {step.result, step.op1, step.op2}, NaNHandler<fsize, DefaultIndexer, 3>::GetDefault());
+            code.L(done);
+        }
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
 template<size_t fsize, template<typename> class Indexer, typename Function>
 void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, CheckInputNaN check_input_nan = CheckInputNaN::No, typename NaNHandler<fsize, Indexer, 3>::function_type nan_handler = NaNHandler<fsize, Indexer, 3>::GetDefault()) {
     static_assert(fsize == 32 || fsize == 64, "fsize must be either 32 or 64");
+
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;
+    }
+    if constexpr (is_legacy_and_vex<Function> && std::is_same_v<Indexer<u32>, DefaultIndexer<u32>>) {
+        if (code.HasHostFeature(HostFeature::AVX) && inst->GetArg(2).GetU1() && !ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+            EmitJoinedVectorOperation<fsize>(code, ctx, inst);
+            return;
+        }
+    }
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();

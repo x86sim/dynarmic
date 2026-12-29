@@ -208,7 +208,8 @@ bool ShouldTestInst(u32 instruction, u64 pc) {
     return true;
 }
 
-// FOCUS (environment, comma-separated decoder names, e.g. SUBS_imm,CSEL,CBZ): 3 of 4 instructions are one of these
+// FOCUS (environment, comma-separated decoder names, e.g. SUBS_imm,CSEL,CBZ): 3 of 4 instructions are one of these. With FEW too
+// they are all on the first four registers
 u32 GenInst(u64 pc) {
     static const std::vector<InstructionGenerator> focus = [] {
         std::vector<InstructionGenerator> g;
@@ -231,7 +232,8 @@ u32 GenInst(u64 pc) {
     }();
     if (!focus.empty() && RandInt(0, 3) != 0) {
         for (;;) {
-            const u32 inst = focus[RandInt<size_t>(0, focus.size() - 1)].Generate();
+            static const bool few = std::getenv("FEW") != nullptr;
+            const u32 inst = focus[RandInt<size_t>(0, focus.size() - 1)].Generate() & (few ? ~0x001C'039Cu : ~0u);
             if (ShouldTestInst(inst, pc)) {
                 return inst;
             }

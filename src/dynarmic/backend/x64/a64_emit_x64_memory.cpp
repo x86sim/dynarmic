@@ -123,8 +123,39 @@ static bool OnlyAdds(const IR::Inst& add) {
     return !add.GetArg(0).IsImmediate() && add.GetArg(2).IsImmediate() && !add.GetArg(2).GetU1() && !add.HasAssociatedPseudoOperation();
 }
 
+// Arithmetic whose NaNs EmitX64 looks at together (FPThreeOp, EmitJoinedVectorOperation): what is alike has the same number; 0: none
+static size_t ArithmeticKind(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::FPAdd32:
+    case IR::Opcode::FPSub32:
+    case IR::Opcode::FPMul32:
+    case IR::Opcode::FPDiv32:
+        return 32;
+    case IR::Opcode::FPAdd64:
+    case IR::Opcode::FPSub64:
+    case IR::Opcode::FPMul64:
+    case IR::Opcode::FPDiv64:
+        return 64;
+    case IR::Opcode::FPVectorAdd32:
+    case IR::Opcode::FPVectorSub32:
+    case IR::Opcode::FPVectorMul32:
+    case IR::Opcode::FPVectorDiv32:
+        return 4 * 32;
+    case IR::Opcode::FPVectorAdd64:
+    case IR::Opcode::FPVectorSub64:
+    case IR::Opcode::FPVectorMul64:
+    case IR::Opcode::FPVectorDiv64:
+        return 2 * 64 + 1;
+    default:
+        return 0;
+    }
+}
+
 void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
     const IR::Inst *before = nullptr, *current = nullptr;
+    // of arithmetic: how many steps it takes with those that only compute its operands
+    std::vector<std::pair<const IR::Inst*, size_t>> steps;
+    const bool joins_steps = code.HasHostFeature(HostFeature::AVX) && !ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN);
     for (const auto& inst : ctx.block) {
         before = std::exchange(current, &inst);
         const auto computes = [&](size_t arg, IR::Opcode op) {
@@ -134,6 +165,22 @@ void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
             const IR::Inst* const value = inst.GetArg(arg).GetInst();
             return value->GetOpcode() == op && value->UseCount() == 1 && !value->GetArg(0).IsImmediate();
         };
+        if (const size_t kind = joins_steps ? ArithmeticKind(inst.GetOpcode()) : 0) {
+            size_t n = 1;
+            for (const size_t arg : {0, 1}) {
+                const IR::Value v = inst.GetArg(arg);
+                if (v.IsImmediate() || v.GetInst()->UseCount() != 1 || ArithmeticKind(v.GetInst()->GetOpcode()) != kind) {
+                    continue;
+                }
+                const size_t of_it = std::find_if(steps.begin(), steps.end(), [&](const auto& s) { return s.first == v.GetInst(); })->second;
+                if (n + of_it <= 4) {  // each keeps its operands and result in registers to the end
+                    n += of_it;
+                    ctx.computed_at_use.push_back(v.GetInst());
+                }
+            }
+            steps.emplace_back(&inst, n);
+            continue;
+        }
         switch (inst.GetOpcode()) {
         case IR::Opcode::Add32:
         case IR::Opcode::Add64:

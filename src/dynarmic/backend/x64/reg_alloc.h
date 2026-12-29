@@ -125,7 +125,7 @@ public:
     explicit RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order, std::span<const Pinned> pinned, std::vector<HostLocInfo>& locations);
 
     /// without: an argument that is not defined, as the instruction computes it itself (EmitContext::computed_at_use)
-    ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
+    ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {}, std::optional<size_t> also_without = {});
     void RegisterPseudoOperation(IR::Inst* inst);
     bool IsValueLive(IR::Inst* inst) const;
 
@@ -165,6 +165,8 @@ public:
     /// For a value that nothing reads
     void DefineUnread(IR::Inst* inst);
     bool IsIn(const Argument& arg, const Xbyak::Reg& reg) const;
+    /// The XMM register that has the argument and nothing wider than so many bits
+    std::optional<Xbyak::Xmm> XmmWithin(const Argument& arg, size_t bits) const;
     /// Of the values in the register: the bits of the widest one
     size_t WidthIn(const Xbyak::Reg& reg) const;
     /// x86Sim: of two operands that may change places, puts the one first that a UseScratchGpr takes over without a copy

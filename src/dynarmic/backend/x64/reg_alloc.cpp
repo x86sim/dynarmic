@@ -279,12 +279,12 @@ RegAlloc::RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::s
     ForgetHomes();
 }
 
-RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without) {
+RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without, std::optional<size_t> also_without) {
     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
     for (size_t i = 0; i < inst->NumArgs(); i++) {
         const IR::Value arg = inst->GetArg(i);
         ret[i].value = arg;
-        if (i != without && !arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+        if (i != without && i != also_without && !arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
             const auto loc = ValueLocation(arg.GetInst());
             ASSERT_MSG(loc, "argument must already been defined");
             LocInfo(*loc).AddArgReference();
@@ -483,6 +483,14 @@ void RegAlloc::FreePinned(const Xbyak::Reg& reg) {
 
 bool RegAlloc::IsIn(const Argument& arg, const Xbyak::Reg& reg) const {
     return !arg.IsImmediate() && ValueLocation(arg.value.GetInst()) == LocationOf(reg);
+}
+
+std::optional<Xbyak::Xmm> RegAlloc::XmmWithin(const Argument& arg, size_t bits) const {
+    if (arg.IsImmediate()) {
+        return std::nullopt;
+    }
+    const HostLoc loc = *ValueLocation(arg.value.GetInst());
+    return HostLocIsXMM(loc) && !LocInfo(loc).IsLocked() && LocInfo(loc).GetMaxBitWidth() <= bits ? std::optional{HostLocToXmm(loc)} : std::nullopt;
 }
 
 size_t RegAlloc::WidthIn(const Xbyak::Reg& reg) const {

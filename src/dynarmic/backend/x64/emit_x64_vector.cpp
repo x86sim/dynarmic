@@ -1020,17 +1020,25 @@ void EmitX64::EmitVectorBroadcastElement8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastElement16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (const u8 index = args[1].GetImmediateU8(); code.HasHostFeature(HostFeature::AVX2)) {
+        const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        if (index == 0) {
+            code.vpbroadcastw(result, source);
+        } else if (index < 4) {
+            code.vpshuflw(result, source, mcl::bit::replicate_element<2, u8>(index));
+            code.vpunpcklqdq(result, result, result);
+        } else {
+            code.vpshufhw(result, source, mcl::bit::replicate_element<2, u8>(u8(index - 4)));
+            code.vpunpckhqdq(result, result, result);
+        }
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 8);
-
-    if (index == 0 && code.HasHostFeature(HostFeature::AVX2)) {
-        code.vpbroadcastw(a, a);
-
-        ctx.reg_alloc.DefineValue(inst, a);
-        return;
-    }
 
     if (index < 4) {
         code.pshuflw(a, a, mcl::bit::replicate_element<2, u8>(index));
@@ -1064,19 +1072,22 @@ void EmitX64::EmitVectorBroadcastElement32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastElement64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 2);
 
     if (code.HasHostFeature(HostFeature::AVX)) {
-        code.vpermilpd(a, a, mcl::bit::replicate_element<1, u8>(index));
+        const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.vpermilpd(result, source, mcl::bit::replicate_element<1, u8>(index));
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+    const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
+    if (index == 0) {
+        code.punpcklqdq(a, a);
     } else {
-        if (index == 0) {
-            code.punpcklqdq(a, a);
-        } else {
-            code.punpckhqdq(a, a);
-        }
+        code.punpckhqdq(a, a);
     }
     ctx.reg_alloc.DefineValue(inst, a);
 }
