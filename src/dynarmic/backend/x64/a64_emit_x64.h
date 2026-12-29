@@ -153,6 +153,7 @@ public:
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
+    void AddRestOfLoops(tsl::robin_set<IR::LocationDescriptor>& locations) const;
 
     /// x86Sim Speed 8 (shared translations): GetBlock's FastDispatch probe (one atomic 16-byte read of the entry the
     /// dispatcher would use) and fill (only with the shared mutex held).

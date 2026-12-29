@@ -14,6 +14,7 @@
  *     --disasm       print the host code of each case's blocks
  *     --shared       shared translations (as libarm64jit; default: a thread's own)
  *     --image        translate every block ahead, in the order and layout of the AOT image builder (with --shared)
+ *     --patched      one instruction is another one at first: that is run, then put right and invalidated, and the case is run
  *     --saved        as --image, and saved to a file and loaded from it by a process's other translator: as an image every other
  *                    case, else as a process's own translations
  *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
@@ -381,6 +382,19 @@ void Gen(u64 seed, size_t count, const char* path, bool loops) {
     std::fclose(f);
 }
 
+// An instruction of the case that it ends without too: no branch back, and nothing that may be a loop's counter
+u32 PatchPlace(const Case& c, size_t k) {
+    for (u32 i = 0; i < c.n; i++) {
+        const u32 at = static_cast<u32>((k * 7 + i) % (c.n - 1)), inst = c.insns[at];
+        const bool back = (inst & 0x7E00'0000) == 0x3400'0000 || (inst & 0xFF00'0000) == 0x5400'0000 ? (inst >> 23 & 1) != 0 : false;
+        const bool counts = (inst & 0xDFFF'FC00) == 0xD100'0400 || (inst & 0xFFE0'0000) == 0xD280'0000;
+        if (!back && !counts) {
+            return at;
+        }
+    }
+    return c.n;
+}
+
 int Run(const char* path, int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     size_t interp = 0;
@@ -389,7 +403,7 @@ int Run(const char* path, int argc, char** argv) {
     bool dump = false;
     bool disasm = false;
     bool checked = false;
-    bool shared = false, image = false, saved = false;
+    bool shared = false, image = false, saved = false, patched = false;
     A64::PinnedRegisters pin{32, 0, 8};
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
@@ -403,6 +417,8 @@ int Run(const char* path, int argc, char** argv) {
             shared = true;
         } else if (a == "--image") {
             shared = image = true;
+        } else if (a == "--patched") {
+            patched = true;
         } else if (a == "--saved") {
             shared = image = saved = true;
         } else if (a == "--checked") {
@@ -495,11 +511,13 @@ int Run(const char* path, int argc, char** argv) {
             continue;
         }
         const Case& c = cases[k];
-        env.c = &c;
-        env.outside.clear();
-        env.events.clear();
+        Case before = c;
+        const u32 patch = patched ? PatchPlace(c, k) : c.n;
+        if (patch < c.n) {
+            before.insns[patch] = 0xD503201F;  // nop
+        }
+        env.c = &before;
         FillSandbox(c.mem_seed);
-        std::memcpy(g_sandbox, g_pristine.data(), kSandboxSize);
         std::array<u64, 31> regs;
         std::memcpy(regs.data(), c.regs, sizeof regs);
         std::array<A64::Vector, 32> vecs;
@@ -535,18 +553,30 @@ int Run(const char* path, int argc, char** argv) {
         A64::Jit& jit = saved ? *other_jit : *jit_ptr;
         env.jit = &jit;
         running_jit = &jit;
-        jit.ClearExclusiveState();
-        jit.SetRegisters(regs);
-        jit.SetVectors(vecs);
-        jit.SetSP(c.sp);
-        jit.SetPC(c.pc);
-        jit.SetPstate(c.pstate);
-        jit.SetFpcr(c.fpcr);
-        jit.SetFpsr(0);
-        tpidr = 0x1111;
-        running = k;
-        const HaltReason hr = jit.Run();
-        running = ~u64(0);
+        const auto run = [&] {
+            env.outside.clear();
+            env.events.clear();
+            std::memcpy(g_sandbox, g_pristine.data(), kSandboxSize);
+            jit.ClearExclusiveState();
+            jit.SetRegisters(regs);
+            jit.SetVectors(vecs);
+            jit.SetSP(c.sp);
+            jit.SetPC(c.pc);
+            jit.SetPstate(c.pstate);
+            jit.SetFpcr(c.fpcr);
+            jit.SetFpsr(0);
+            tpidr = 0x1111;
+            running = k;
+            const HaltReason hr = jit.Run();
+            running = ~u64(0);
+            return hr;
+        };
+        if (patch < c.n) {
+            run();
+            jit.InvalidateCacheRange(c.pc + 4 * patch, 4);
+        }
+        env.c = &c;
+        const HaltReason hr = run();
         running_jit = jit_ptr.get();
         if (disasm) {
             jit.DumpDisassembly();

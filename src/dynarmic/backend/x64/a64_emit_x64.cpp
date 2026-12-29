@@ -2804,8 +2804,34 @@ bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
     if (locations.empty()) {
         return false;
     }
+    AddRestOfLoops(locations);
     InvalidateBasicBlocks(locations);
     return true;
+}
+
+// A loop with a register map of its own goes as a whole, with the block that goes into it: translated again it may get another map, and
+// that block would only lead back to itself.
+void A64EmitX64::AddRestOfLoops(tsl::robin_set<IR::LocationDescriptor>& locations) const {
+    const auto known = [this](const IR::LocationDescriptor& l) { return block_descriptors.count(l) || (static_image.active && static_image.Index(l.Value()) < static_image.n_blocks); };
+    std::vector<A64::LocationDescriptor> entries;
+    for (const auto& l : locations) {
+        const A64::LocationDescriptor location{l};
+        if (const auto head = location.LoopHead()) {
+            entries.push_back(location.SetPC(*head));
+        } else if (location.PC() >> A64::LocationDescriptor::loop_shift == 0 && known(location.InLoop(location.PC()))) {
+            entries.push_back(location);
+        }
+    }
+    std::sort(entries.begin(), entries.end(), std::less<A64::LocationDescriptor>{});
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+    for (const auto& entry : entries) {
+        locations.insert(entry);
+        for (u64 i = 0; i <= A64::LocationDescriptor::max_loop_distance; i++) {
+            if (const IR::LocationDescriptor l = entry.AdvancePC(static_cast<int>(i * 4)).InLoop(entry.PC()); known(l)) {
+                locations.insert(l);
+            }
+        }
+    }
 }
 
 namespace {

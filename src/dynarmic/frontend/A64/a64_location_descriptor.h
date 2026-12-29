@@ -54,7 +54,8 @@ public:
     FP::FPCR FPCR() const { return fpcr; }
     bool SingleStepping() const { return single_stepping; }
     std::optional<u64> LoopHead() const { return loop ? std::optional{pc - u64(loop - 1) * 4} : std::nullopt; }
-    /// head: of a loop below 2^47 that this is in, up to 510 instructions behind it
+    static constexpr u64 max_loop_distance = 510;
+    /// head: of a loop below 2^47 that this is in, up to max_loop_distance instructions behind it
     LocationDescriptor InLoop(u64 head) const {
         LocationDescriptor l = *this;
         l.loop = static_cast<u16>((pc - head) / 4 + 1);
