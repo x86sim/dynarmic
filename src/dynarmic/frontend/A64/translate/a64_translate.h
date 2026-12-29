@@ -59,6 +59,9 @@ struct TranslationOptions {
 
     /// x86Sim: LDP / STP of two general-purpose registers stay two accesses (a host without 16-byte accesses that are one)
     bool split_pairs = false;
+
+    /// x86Sim: the backend has IR::Opcode::SHA1Hash and SHA1MessageSchedule1. Else they are made of others.
+    bool sha1_instructions = false;
 };
 
 /**

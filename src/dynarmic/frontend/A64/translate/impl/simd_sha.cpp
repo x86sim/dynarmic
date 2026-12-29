@@ -49,18 +49,30 @@ IR::U128 SHA1HashUpdate(IREmitter& ir, Vec Vm, Vec Vn, Vec Vd, SHA1HashUpdateFun
 }  // Anonymous namespace
 
 bool TranslatorVisitor::SHA1C(Vec Vm, Vec Vn, Vec Vd) {
+    if (options.sha1_instructions) {
+        ir.SetQ(Vd, ir.SHA1Hash(ir.GetQ(Vd), ir.GetQ(Vn), ir.GetQ(Vm), IR::IREmitter::SHA1Function::Choose));
+        return true;
+    }
     const IR::U128 result = SHA1HashUpdate(ir, Vm, Vn, Vd, SHAchoose);
     ir.SetQ(Vd, result);
     return true;
 }
 
 bool TranslatorVisitor::SHA1M(Vec Vm, Vec Vn, Vec Vd) {
+    if (options.sha1_instructions) {
+        ir.SetQ(Vd, ir.SHA1Hash(ir.GetQ(Vd), ir.GetQ(Vn), ir.GetQ(Vm), IR::IREmitter::SHA1Function::Majority));
+        return true;
+    }
     const IR::U128 result = SHA1HashUpdate(ir, Vm, Vn, Vd, SHAmajority);
     ir.SetQ(Vd, result);
     return true;
 }
 
 bool TranslatorVisitor::SHA1P(Vec Vm, Vec Vn, Vec Vd) {
+    if (options.sha1_instructions) {
+        ir.SetQ(Vd, ir.SHA1Hash(ir.GetQ(Vd), ir.GetQ(Vn), ir.GetQ(Vm), IR::IREmitter::SHA1Function::Parity));
+        return true;
+    }
     const IR::U128 result = SHA1HashUpdate(ir, Vm, Vn, Vd, SHAparity);
     ir.SetQ(Vd, result);
     return true;
@@ -71,16 +83,7 @@ bool TranslatorVisitor::SHA1SU0(Vec Vm, Vec Vn, Vec Vd) {
     const IR::U128 m = ir.GetQ(Vm);
     const IR::U128 n = ir.GetQ(Vn);
 
-    IR::U128 result = [&] {
-        const IR::U64 d_high = ir.VectorGetElement(64, d, 1);
-        const IR::U64 n_low = ir.VectorGetElement(64, n, 0);
-        const IR::U128 zero = ir.ZeroVector();
-
-        const IR::U128 tmp1 = ir.VectorSetElement(64, zero, 0, d_high);
-        return ir.VectorSetElement(64, tmp1, 1, n_low);
-    }();
-
-    result = ir.VectorEor(ir.VectorEor(result, d), m);
+    const IR::U128 result = ir.VectorEor(ir.VectorEor(ir.VectorExtract(d, n, 64), d), m);
 
     ir.SetQ(Vd, result);
     return true;
@@ -89,6 +92,10 @@ bool TranslatorVisitor::SHA1SU0(Vec Vm, Vec Vn, Vec Vd) {
 bool TranslatorVisitor::SHA1SU1(Vec Vn, Vec Vd) {
     const IR::U128 d = ir.GetQ(Vd);
     const IR::U128 n = ir.GetQ(Vn);
+    if (options.sha1_instructions) {
+        ir.SetQ(Vd, ir.SHA1MessageSchedule1(d, n));
+        return true;
+    }
 
     // Shuffle down the whole vector and zero out the top 32 bits
     const IR::U128 shuffled_n = ir.VectorSetElement(32, ir.VectorRotateWholeVectorRight(n, 32), 3, ir.Imm32(0));
@@ -104,12 +111,7 @@ bool TranslatorVisitor::SHA1SU1(Vec Vn, Vec Vd) {
 }
 
 bool TranslatorVisitor::SHA1H(Vec Vn, Vec Vd) {
-    const IR::U128 data = ir.GetS(Vn);
-
-    const IR::U128 result = ir.VectorOr(ir.VectorLogicalShiftLeft(32, data, 30),
-                                        ir.VectorLogicalShiftRight(32, data, 2));
-
-    ir.SetS(Vd, result);
+    V_scalar(32, Vd, ir.RotateRight(IR::U32{V_scalar(32, Vn)}, ir.Imm8(2)));
     return true;
 }
 

@@ -218,6 +218,10 @@ public:
 
     U8 SM4AccessSubstitutionBox(const U8& a);
 
+    enum class SHA1Function { Choose, Parity, Majority };
+    /// ARM's SHA1C, SHA1P, SHA1M: four rounds on x, with e in the lowest element of y
+    U128 SHA1Hash(const U128& x, const U128& y, const U128& w, SHA1Function function);
+    U128 SHA1MessageSchedule1(const U128& x, const U128& y);
     U128 SHA256Hash(const U128& x, const U128& y, const U128& w, bool part1);
     U128 SHA256MessageSchedule0(const U128& x, const U128& y);
     U128 SHA256MessageSchedule1(const U128& x, const U128& y, const U128& z);

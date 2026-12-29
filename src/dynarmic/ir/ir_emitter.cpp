@@ -924,6 +924,14 @@ U8 IREmitter::SM4AccessSubstitutionBox(const U8& a) {
     return Inst<U8>(Opcode::SM4AccessSubstitutionBox, a);
 }
 
+U128 IREmitter::SHA1Hash(const U128& x, const U128& y, const U128& w, SHA1Function function) {
+    return Inst<U128>(Opcode::SHA1Hash, x, y, w, Imm8(static_cast<u8>(function)));
+}
+
+U128 IREmitter::SHA1MessageSchedule1(const U128& x, const U128& y) {
+    return Inst<U128>(Opcode::SHA1MessageSchedule1, x, y);
+}
+
 U128 IREmitter::SHA256Hash(const U128& x, const U128& y, const U128& w, bool part1) {
     return Inst<U128>(Opcode::SHA256Hash, x, y, w, Imm1(part1));
 }
