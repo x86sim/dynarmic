@@ -264,6 +264,7 @@ protected:
     Xbyak::Label EmitCond(IR::Cond cond);
     // x86Sim: brings cond into the host flags where it is not there yet; the condition code that answers it (HostCC)
     int EmitHostCond(IR::Cond cond);
+    bool HostFlagsAreOf(const IR::Value& v) const { return flags_of_result && !v.IsImmediate() && v.GetInst() == flags_of_result; }
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)
@@ -279,6 +280,10 @@ protected:
     // instruction before a CheckBit terminal: it sets the host flag only (no setcc), and that SetCheckBit stores nothing
     bool check_bit_flag_only = false;
     HostFlags host_flags_kind = HostFlags::Arm;
+    // The And, AndNot, Or or Eor whose result the host flags are still those of, as a test of it would set them; null: none
+    const IR::Inst* flags_of_result = nullptr;
+    // A select that finds the guest's flags stored loads all of them for the readers after it, and says so here
+    bool load_all_flags = false;
     // x86Sim: the host condition code that answers cond from the host flags, -1: none. 16 and 17: equal (e and np) and
     // not equal (ne or p) after a ucomis.
     static int HostCC(IR::Cond cond, HostFlags kind);

@@ -443,6 +443,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
     host_flags_hold_nzcv = false;
     host_cf_is_check_bit = false;
+    flags_of_result = nullptr;
     IR::Inst* prev_inst = nullptr;
     IR::Inst* prev_prev_inst = nullptr;
     // x86Sim: the block ends in a CheckBit terminal right after its last instruction (nothing emitted in between)
@@ -509,6 +510,31 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
         reg_alloc.result_hint = ResultHint(block, iter);
 
+        // The host flags of a result last as long as what follows only moves values, which it does without xor then
+        if (flags_of_result) {
+            const bool reads_them = (op == IR::Opcode::IsZero32 || op == IR::Opcode::IsZero64 || op == IR::Opcode::GetNZCVFromOp) && HostFlagsAreOf(inst->GetArg(0));
+            if (reads_them || KeepsHostFlags(ctx, *inst)) {
+                ctx.reg_alloc.preserve_flags = true;
+            } else {
+                flags_of_result = nullptr;
+            }
+        }
+        const IR::Inst* const had_flags_of = flags_of_result;
+        // Another reader of the stored flags soon after this select: it finds them in the host's
+        load_all_flags = select && !flags_before && [&] {
+            auto next = std::next(iter);
+            for (int far = 0; far < 6 && next != block.end(); far++, ++next) {
+                const IR::Opcode o = next->GetOpcode();
+                if (o == IR::Opcode::ConditionalSelect32 || o == IR::Opcode::ConditionalSelect64) {
+                    return true;
+                }
+                if (!KeepsHostFlags(ctx, *next)) {
+                    return false;
+                }
+            }
+            return false;
+        }();
+
         // Call the relevant Emit* member function.
         if (flags_before || !EmitInPlace(ctx, iter)) switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)            \
@@ -533,8 +559,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         ctx.reg_alloc.EndOfAllocScope();
         ctx.reg_alloc.preserve_flags = false;
         check_bit_flag_only = false;
-        host_flags_hold_nzcv = flags_after || (flags_before && keeps_flags);
-        if (flags_after) {
+        if (flags_of_result == had_flags_of && !(KeepsHostFlags(ctx, *inst))) {
+            flags_of_result = nullptr;  // neither its own nor kept
+        }
+        host_flags_hold_nzcv = flags_after || (flags_before && keeps_flags) || load_all_flags;
+        if (flags_after || load_all_flags) {
             host_flags_kind = flags_only.value_or(HostFlags::Sub);
         }
         host_zf_is_check_bit = zf_after;
@@ -3299,6 +3328,13 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.SetHome(to_store, static_cast<size_t>(reg));
     } else {
         // TODO: zext tracking, xmm variant
+        if (args[1].IsInGpr()) {
+            const Xbyak::Reg64 value = ctx.reg_alloc.UseGpr(args[1]);
+            const Xbyak::Reg64 to_store = ctx.reg_alloc.ScratchGpr();
+            code.mov(to_store.cvt32(), value.cvt32());
+            code.mov(addr, to_store);
+            return;
+        }
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(args[1]);
         code.mov(to_store.cvt32(), to_store.cvt32());
         code.mov(addr, to_store);

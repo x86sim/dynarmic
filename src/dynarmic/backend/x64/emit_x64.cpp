@@ -554,9 +554,11 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(inst, rax);
         return;
     }
-    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
+    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);  // (a mov at most)
     const Xbyak::Reg value = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
-    code.test(value, value);
+    if (!HostFlagsAreOf(inst->GetArg(0))) {
+        code.test(value, value);
+    }
     if (ctx.FlagsOnly(inst)) {
         ctx.reg_alloc.DefineValue(inst, value);  // read by nobody
         return;
