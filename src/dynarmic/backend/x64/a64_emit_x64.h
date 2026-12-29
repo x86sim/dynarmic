@@ -9,6 +9,7 @@
 #include <atomic>
 
 #include <array>
+#include <bitset>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -16,10 +17,13 @@
 #include <tuple>
 #include <vector>
 
+#include <mcl/bit_cast.hpp>
+
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/a64_loop_map.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/emit_x64_memory_constants.h"
 #include "dynarmic/backend/x64/fastmem_table.h"
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
@@ -325,38 +329,59 @@ protected:
     void (*memory_exclusive_write_128)();
     void GenMemory128Accessors();
 
-    // The fallback of each kind of access: ordered or not, its bits (kInXmm added), and the registers of its address and value. An
-    // array: every process fills it as it starts, and a sorted map made room for each of ~2,000 entries in the middle of the others.
+    // What calls the callback of an access that faulted, for each kind of access: ordered or not, its bits (kInXmm added), and the
+    // registers of its address and value. Each has a place, which its key tells, and is made there when it is needed first
+    // (MakeFallback): there are thousands, a process uses a few, and all of them took 4 MB of memory and most of its start.
     class FallbackMap {
     public:
+        enum class Kind : u8 { Read, Write, ExclusiveWrite };
         using Key = std::tuple<bool, size_t, int, int>;
         using Function = void (*)();
-        Function& operator[](const Key& key) { return functions[Index(key)]; }
-        Function At(const Key& key) const { return functions[Index(key)]; }
-        /// f(key, function) for all there are, in the order of the keys
-        template<typename F>
-        void ForEach(F f) const {
-            for (size_t i = 0; i < functions.size(); i++) {
-                if (functions[i]) {
-                    f(Key{i / (kBits.size() * 256) != 0, kBits[i / 256 % kBits.size()], static_cast<int>(i / 16 % 16), static_cast<int>(i % 16)}, functions[i]);
-                }
-            }
-        }
-
-    private:
+        static constexpr size_t kBytes = 512;  // each has room for so many
         static constexpr std::array<size_t, 7> kBits{8, 16, 32, 33, 64, 65, 128};
-        static size_t Index(const Key& key) {
+        static constexpr size_t kPerKind = 2 * kBits.size() * 256;
+
+        explicit FallbackMap(Kind kind)
+                : kind(kind) {}
+        void SetFirst(const u8* p) { first = p; }
+        /// null: there is no such access
+        Function operator[](const Key& key) const {
             const auto [ordered, bits, address, value] = key;
             const size_t b = static_cast<size_t>(std::find(kBits.begin(), kBits.end(), bits) - kBits.begin());
-            ASSERT(b < kBits.size() && static_cast<unsigned>(address) < 16 && static_cast<unsigned>(value) < 16);
-            return ((ordered * kBits.size() + b) * 16 + static_cast<size_t>(address)) * 16 + static_cast<size_t>(value);
+            const auto is_gpr = [](int reg) { return reg >= 0 && reg < 16 && reg != 4 && reg != 15; };
+            const bool in_xmm = bits == 128 || bits % 8 == kInXmm;
+            const bool zero = kind == Kind::Write && value == kZeroValue && !ordered;
+            if (b == kBits.size() || !is_gpr(address) || value < 0 || value >= 16 || (!in_xmm && !is_gpr(value) && !zero) || (bits % 8 == kInXmm && (ordered || kind == Kind::ExclusiveWrite))) {
+                return nullptr;
+            }
+            return mcl::bit_cast<Function>(first + (((ordered * kBits.size() + b) * 16 + static_cast<size_t>(address)) * 16 + static_cast<size_t>(value)) * kBytes);
         }
-        std::array<Function, 2 * kBits.size() * 256> functions{};
+        std::optional<Key> KeyOf(u64 function) const {
+            const u64 i = (function - reinterpret_cast<u64>(first)) / kBytes;
+            if (function < reinterpret_cast<u64>(first) || i >= kPerKind) {
+                return std::nullopt;
+            }
+            return Key{i / 256 >= kBits.size(), kBits[i / 256 % kBits.size()], static_cast<int>(i / 16 % 16), static_cast<int>(i % 16)};
+        }
+
+        const Kind kind;
+
+    private:
+        const u8* first = nullptr;
     };
-    FallbackMap read_fallbacks;
-    FallbackMap write_fallbacks;
-    FallbackMap exclusive_write_fallbacks;
+    FallbackMap read_fallbacks{FallbackMap::Kind::Read};
+    FallbackMap write_fallbacks{FallbackMap::Kind::Write};
+    FallbackMap exclusive_write_fallbacks{FallbackMap::Kind::ExclusiveWrite};
+    const u8* fallbacks_begin = nullptr;
+    std::bitset<3 * FallbackMap::kPerKind> fallbacks_made;
     void GenFastmemFallbacks();
+    ArgCallback CallbackOf(FallbackMap::Kind kind, size_t bits) const;
+    void EmitFallback(FallbackMap::Kind kind, const FallbackMap::Key& key);
+    void MakeFallback(u64 function);
+    void CallFallback(FallbackMap::Function function) {
+        MakeFallback(mcl::bit_cast<u64>(function));
+        code.call(function);
+    }
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_call_stack_miss = nullptr;
@@ -506,6 +531,11 @@ protected:
             fc.call_rip &= ~kInLoop;
             fc.pinned_routines = LoopRoutines(rip);
         }
+    }
+    void FinishFastmemCall(const FakeCall& fc) {
+        code.EnableWriting();
+        MakeFallback(fc.call_rip);
+        code.DisableWriting();
     }
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();

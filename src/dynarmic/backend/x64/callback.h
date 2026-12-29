@@ -54,6 +54,7 @@ public:
 
     void EmitCall(BlockOfCode& code, std::function<void(RegList)> fn) const override;
     void EmitCallWithReturnPointer(BlockOfCode& code, std::function<void(Xbyak::Reg64, RegList)> fn) const override;
+    u64 FunctionAddress() const { return reinterpret_cast<u64>(fn); }
 
 private:
     void (*fn)();

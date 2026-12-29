@@ -1413,21 +1413,20 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
 
     // Fastmem fault sites that sit inside a persisted block. Rebind callbacks by fallback-table
     // key on load (not absolute prelude addr). Sites in HostCall gaps are dropped with the scrub.
-    std::unordered_map<u64, FastmemPersist> cb_to_key;
-    auto index_fb = [&](u8 kind, const auto& map) {
-        map.ForEach([&](const FallbackMap::Key& tup, FallbackMap::Function fn) {
-            FastmemPersist k{};
-            k.kind = kind;
-            k.ordered = static_cast<u8>(std::get<0>(tup));
-            k.bitsize = static_cast<u16>(std::get<1>(tup));
-            k.vaddr_idx = static_cast<u8>(std::get<2>(tup));
-            k.value_idx = static_cast<u8>(std::get<3>(tup));
-            cb_to_key.emplace(reinterpret_cast<u64>(fn), k);
-        });
+    const auto key_of = [&](u64 function) -> std::optional<FastmemPersist> {
+        for (const FallbackMap* map : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
+            if (const auto key = map->KeyOf(function)) {
+                FastmemPersist k{};
+                k.kind = static_cast<u8>(map->kind);
+                k.ordered = static_cast<u8>(std::get<0>(*key));
+                k.bitsize = static_cast<u16>(std::get<1>(*key));
+                k.vaddr_idx = static_cast<u8>(std::get<2>(*key));
+                k.value_idx = static_cast<u8>(std::get<3>(*key));
+                return k;
+            }
+        }
+        return std::nullopt;
     };
-    index_fb(0, read_fallbacks);
-    index_fb(1, write_fallbacks);
-    index_fb(2, exclusive_write_fallbacks);
     std::vector<FastmemPersist> fm_entries;
     fm_entries.reserve(fastmem_patch_info.size());
     const auto save_fm = [&](u64 fault_rip, const FastmemPatchInfo& info) {
@@ -1441,11 +1440,11 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         if (info.resume_rip < begin_u || info.resume_rip > end_u + 64) {
             return;
         }
-        const auto it = cb_to_key.find(info.callback & ~kInLoop);
-        if (it == cb_to_key.end()) {
+        const auto key = key_of(info.callback & ~kInLoop);
+        if (!key) {
             return;  // unknown trampoline (e.g. exclusive-read path); skip site
         }
-        FastmemPersist e = it->second;
+        FastmemPersist e = *key;
         e.ordered |= info.callback & kInLoop ? 2 : 0;
         e.fault_off = static_cast<s64>(fault_off);
         e.resume_off = static_cast<s64>(info.resume_rip - begin_u);
@@ -2056,11 +2055,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         mix(prelude_size);
         mix(cache_lo);
         mix(cache_hi);
-        for (const auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
-            u64 x = 0;
-            m->ForEach([&](const FallbackMap::Key&, FallbackMap::Function fn) { x += reinterpret_cast<u64>(fn) * 0x9E3779B97F4A7C15ull; });
-            mix(x);
-        }
+        mix(reinterpret_cast<u64>(fallbacks_begin));
         char hex[24];
         std::snprintf(hex, sizeof hex, ".%016llx.map", static_cast<unsigned long long>(h));
         map_path = path + hex;
@@ -2236,7 +2231,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                                          static_cast<int>(fm.vaddr_idx), static_cast<int>(fm.value_idx));
         void (*fn)() = nullptr;
         if (fm.kind <= 2) {
-            fn = (fm.kind == 0 ? read_fallbacks : fm.kind == 1 ? write_fallbacks : exclusive_write_fallbacks).At(key);
+            fn = (fm.kind == 0 ? read_fallbacks : fm.kind == 1 ? write_fallbacks : exclusive_write_fallbacks)[key];
         }
         if (!fn) {
             continue;
@@ -2268,6 +2263,9 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             const u64 old_target = static_cast<u64>(static_cast<s64>(reinterpret_cast<u64>(call_site) + 5) + old_rel);
             const bool to_prelude = old_target >= prelude_begin && old_target < new_begin;
             if (call_site[0] == 0xE8 && to_prelude) {
+                if (!lazy) {
+                    MakeFallback(reinterpret_cast<u64>(fn));  // (in an image, whose blocks are not translated again for their faults, no such call is reached)
+                }
                 const u64 next = reinterpret_cast<u64>(call_site) + 5;
                 const s32 rel = static_cast<s32>(static_cast<s64>(reinterpret_cast<u64>(fn) - next));
                 if (std::memcmp(call_site + 1, &rel, sizeof(rel)) != 0) {  // no write (page copy) when unchanged

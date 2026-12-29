@@ -49,6 +49,7 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
         do_not_fastmem.insert(marker);
         InvalidateBasicBlocks({std::get<0>(marker)});
     }
+    FinishFastmemCall(result);
 
     return result;
 }
@@ -83,17 +84,12 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
     const auto pinned = [this](int host) { return IsPinnedHost(host) || host == A64::PinnedRegisters::hosts.back(); };  // (in a loop: LoopMap)
     if (pinned(reg)) {
         for (const auto* fallbacks : {&read_fallbacks, &write_fallbacks}) {
-            fallbacks->ForEach([&](const auto& key, auto fn) {
-                if (address_reg == reg && mcl::bit_cast<u64>(fn) == fc.call_rip) {
-                    const auto [ordered, bitsize, vaddr_idx, value_idx] = key;
-                    for (address_reg = 0; address_reg == 4 || address_reg == value_idx || pinned(address_reg);) {
-                        address_reg++;
-                    }
-                    fc.call_rip = mcl::bit_cast<u64>(fallbacks->At(std::make_tuple(ordered, bitsize, address_reg, value_idx)));
+            if (const auto key = fallbacks->KeyOf(fc.call_rip)) {
+                const auto [ordered, bitsize, vaddr_idx, value_idx] = *key;
+                for (address_reg = 0; address_reg == 4 || address_reg == value_idx || pinned(address_reg);) {
+                    address_reg++;
                 }
-            });
-            if (address_reg != reg) {
-                break;
+                fc.call_rip = mcl::bit_cast<u64>((*fallbacks)[std::make_tuple(ordered, bitsize, address_reg, value_idx)]);
             }
         }
     }
@@ -190,7 +186,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
             }
         } else ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
-            code.call(wrapped_fn);
+            CallFallback(wrapped_fn);
 
             const u64 loc = mcl::bit_cast<u64>(location);
             AddFastmemSite(loc, FastmemPatchInfo{
@@ -212,7 +208,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
-            code.call(wrapped_fn);
+            CallFallback(wrapped_fn);
             EmitCheckMemoryAbort(ctx, inst, end.get());
             code.jmp(*end, code.T_NEAR);
         });
@@ -323,7 +319,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             }
         } else ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
-            code.call(wrapped_fn);
+            CallFallback(wrapped_fn);
 
             const u64 loc = mcl::bit_cast<u64>(location);
             AddFastmemSite(loc, FastmemPatchInfo{
@@ -345,7 +341,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
-            code.call(wrapped_fn);
+            CallFallback(wrapped_fn);
             EmitCheckMemoryAbort(ctx, inst, end.get());
             code.jmp(*end, code.T_NEAR);
         });
@@ -524,12 +520,12 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
         if (require_abort_handling) {
             ctx.deferred_emits.emplace_back([=, this] {
                 code.L(*abort);
-                code.call(wrapped_fn);
+                CallFallback(wrapped_fn);
                 code.jmp(*end, code.T_NEAR);
             });
         }
     } else {
-        code.call(wrapped_fn);
+        CallFallback(wrapped_fn);
     }
 
     EmitWriteMemoryMov<bitsize>(code, EmitExclusiveSlot(code, conf, tmp, true), value_idx, false);
@@ -656,7 +652,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
 
         ctx.deferred_emits.emplace_back([=, this] {
             code.L(*abort);
-            code.call(wrapped_fn);
+            CallFallback(wrapped_fn);
 
             const u64 loc = mcl::bit_cast<u64>(location);
             AddFastmemSite(loc, FastmemPatchInfo{
@@ -673,7 +669,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
             code.jmp(*end, code.T_NEAR);
         });
     } else {
-        code.call(wrapped_fn);
+        CallFallback(wrapped_fn);
         code.cmp(al, 0);
         code.setz(status.cvt8());
         code.movzx(status.cvt32(), status.cvt8());
