@@ -232,7 +232,7 @@ public:
     const u8* GetConstantPoolData() const { return constant_pool.Data(); }
     size_t GetConstantPoolUsedBytes() const { return constant_pool.UsedBytes(); }
     size_t GetConstantPoolTotalBytes() const { return constant_pool.TotalBytes(); }
-    void RestoreConstantPool(const u8* data, size_t used_bytes) { constant_pool.Restore(data, used_bytes); }
+    void RestoreConstantPool(const u8* data, size_t used_bytes, bool reuse) { constant_pool.Restore(data, used_bytes, reuse); }
     void SetConstantPoolInsertionOffset(size_t bytes) { constant_pool.SetInsertionOffset(bytes); }
 
     const void* GetReturnFromRunCodeAddress() const {

@@ -1034,40 +1034,25 @@ private:
                 return ir_block;
             };
             const A64::LocationDescriptor where{current_location};
-            IR::Block ir_block = translate(where.OutsideLoop());
-            // x86Sim: a loop with a register map of its own (LoopMap): its blocks have locations that say so, and the block that is
-            // asked for is what goes there from everywhere else
+            IR::Block ir_block = translate(current_location);
+            // x86Sim: a loop with a register map of its own (LoopMap): its blocks have locations that say so, which nobody asks for: they
+            // come with the block here, which is what goes there from everywhere else
             std::optional<Loop> loop;
-            if (const u64 head = where.LoopHead().value_or(where.PC()); emitter.HasLoopMaps() && !where.SingleStepping() && head >> A64::LocationDescriptor::loop_shift == 0 && emitter.MayHaveLoopMap(head)) {
+            if (emitter.HasLoopMaps() && !where.SingleStepping() && where.PC() >> A64::LocationDescriptor::loop_shift == 0 && emitter.MayHaveLoopMap(where.PC())) {
                 const auto read_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
-                if (const auto back = FindBranchBack(head, read_code)) {
-                    if (where.LoopHead()) {
-                        IR::Block first = translate(where.SetPC(head));
-                        loop = FindLoop(first, *back, conf.pinned_regs, translate);
-                    } else {
-                        loop = FindLoop(ir_block, *back, conf.pinned_regs, translate);
-                    }
+                if (const auto back = FindBranchBack(where.PC(), read_code)) {
+                    loop = FindLoop(ir_block, *back, conf.pinned_regs, translate);
                 }
             }
             if (in_background && unreadable) {
                 return nullptr;  // its own thread translates it, if it still gets there
             }
             u64 first_pc = where.PC(), last_pc = A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1;
-            if (loop && !where.LoopHead()) {
+            if (loop) {
                 IR::Block entry{current_location};
                 entry.SetEndLocation(where.SetPC(where.PC() + 4));
                 entry.SetTerminal(IR::Term::LinkBlockFast{loop->blocks.front().Location()});
                 ir_block = std::move(entry);
-            } else if (where.LoopHead()) {
-                const auto it = loop ? std::find_if(loop->blocks.begin(), loop->blocks.end(), [&](const IR::Block& b) { return b.Location() == current_location; }) : std::vector<IR::Block>::iterator{};
-                if (loop && it != loop->blocks.end()) {
-                    ir_block = std::move(*it);
-                } else {
-                    loop.reset();  // the code is not what it was: nothing goes there
-                    ir_block.SetLocation(current_location);
-                }
-            }
-            if (loop) {
                 first_pc = loop->map.head;
                 last_pc = loop->map.end - 1;
             }
@@ -1123,14 +1108,14 @@ private:
 
             const auto start_code = block_of_code.getCurr<const u8*>();
             // Emit may re-enter GetBlock via LookupBlock (block linking); recursive_mutex allows that.
-            const CodePtr entrypoint = emitter.Emit(ir_block, loop ? &loop->map : nullptr).entrypoint;
-            if (loop && !where.LoopHead() && !emitter.aot_successors) {  // (the image builder asks for them)
+            if (loop) {
                 for (IR::Block& b : loop->blocks) {
                     if (!emitter.GetBasicBlock(b.Location())) {
                         emitter.Emit(b, &loop->map);
                     }
                 }
             }
+            const CodePtr entrypoint = emitter.Emit(ir_block, loop ? &loop->map : nullptr).entrypoint;
             timespec t1;
             clock_gettime(CLOCK_MONOTONIC, &t1);
             shared->stats.blocks++;

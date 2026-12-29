@@ -413,18 +413,21 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
         std::puts(IR::DumpBlock(block).c_str());
     }
     if (aot_successors) {
-        CollectSuccessors(block.TerminalRef(), *aot_successors);
+        std::vector<u64> next;
+        CollectSuccessors(block.TerminalRef(), next);
         for (const auto& inst : block) {
             if (inst.GetOpcode() == IR::Opcode::PushRSB && inst.GetArg(0).IsImmediate()) {
-                aot_successors->push_back(inst.GetArg(0).GetU64());
+                next.push_back(inst.GetArg(0).GetU64());
             }
             // x86Sim: side exits' targets
             if (inst.GetOpcode() == IR::Opcode::A64SideExitIf) {
-                aot_successors->push_back(inst.GetArg(1).GetU64());
+                next.push_back(inst.GetArg(1).GetU64());
             } else if (inst.GetOpcode() == IR::Opcode::A64SideExitIfBit) {
-                aot_successors->push_back(inst.GetArg(2).GetU64());
+                next.push_back(inst.GetArg(2).GetU64());
             }
         }
+        // the blocks of a loop with a map of its own come with the one that goes into it
+        std::copy_if(next.begin(), next.end(), std::back_inserter(*aot_successors), [](u64 d) { return !A64::LocationDescriptor{IR::LocationDescriptor{d}}.LoopHead(); });
     }
 
     code.EnableWriting();
@@ -461,7 +464,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     // Start emitting.
     // x86Sim Load 1: block entries are not aligned (were 16 bytes, then 4). With the two guard int3s a block's tail padding
     // averaged ~10 bytes: ~10% of the AOT image, whose slab cannot hold the whole hot set, and of every hot code line.
-    const std::optional<FinalJump> joined = JoinFinalJump(block) ? final_jump : std::nullopt;
+    const bool enters_loop = loop && !in_loop;  // (it comes after its loop, so nothing can run into it)
+    const std::optional<FinalJump> joined = !enters_loop && JoinFinalJump(block) ? final_jump : std::nullopt;
     final_jump.reset();
     emitting = block.Location();
     const u8* const entrypoint = code.getCurr();
@@ -702,8 +706,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     }
 
     auto bd = RegisterBlock(descriptor, entrypoint, size);
+    // A loop with a map of its own: the block that goes into it is no use without the loop's first one, and worse: the dispatcher, where
+    // a missing one leads, finds blocks by the PC, and that is where it came from.
+    const auto first_of_loop = enters_loop ? block_descriptors.find(IR::LocationDescriptor{descriptor.InLoop(descriptor.PC())}) : block_descriptors.end();
+    const bool has_loop = !enters_loop || (first_of_loop != block_descriptors.end() && first_of_loop->second.persistable);
     // Track persistable blocks (no host calls; PC filter applied at save time).
-    if (!ctx.has_host_call && !ctx.IsSingleStep()) {
+    if (!ctx.has_host_call && !ctx.IsSingleStep() && has_loop) {
         block_descriptors.find(descriptor).value().persistable = 1;
         bd.persistable = 1;
         if (far_pages.empty()) {
@@ -1248,7 +1256,7 @@ std::vector<u64> A64EmitX64::DynamicDescriptors(u64 lo, u64 hi) {
     std::vector<u64> v;
     for (const auto& [loc, bd] : block_descriptors) {  // static (image) blocks never go in here
         const u64 pc = A64::LocationDescriptor{loc}.PC();
-        if (bd.persistable && pc >= lo && pc < hi) v.push_back(loc.Value());
+        if (bd.persistable && pc >= lo && pc < hi && !A64::LocationDescriptor{loc}.LoopHead()) v.push_back(loc.Value());
     }
     return v;
 }
@@ -1262,7 +1270,7 @@ std::vector<u64> A64EmitX64::UsedImageDescriptors(u64 lo, u64 hi) {
             if (i >= static_image.n_blocks || static_image.Dead(i)) continue;
             const u64 d = static_image.blocks[i].desc;
             const u64 pc = StaticImage::Pc(d);
-            if (pc >= lo && pc < hi) v.push_back(d);
+            if (pc >= lo && pc < hi && !A64::LocationDescriptor{IR::LocationDescriptor{d}}.LoopHead()) v.push_back(d);
         }
     }
     return v;
@@ -1315,36 +1323,8 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             all_blocks.push_back({IR::LocationDescriptor{b.desc}, BlockDescriptor{static_image.code_begin + b.off, b.size, 1}});
         }
     }
-    // A block that goes into a loop with a map of its own is no use without the loop's first block, and worse: the dispatcher, where a
-    // missing one leads, finds blocks by the PC, and that is where it came from.
-    std::map<u64, u64> goes_into_loop;  // where such a jump is: the block that it goes to
-    const auto note_entry = [&](u64 target, PatchInformation::Kind kind, CodePtr site, s32) {
-        const A64::LocationDescriptor desc{IR::LocationDescriptor{target}};
-        if (kind != PatchInformation::FLAGS_PAGE && desc.LoopHead() == desc.PC()) {
-            goes_into_loop.emplace(reinterpret_cast<u64>(site), target);
-        }
-    };
-    patch_information.ForEach(note_entry);
-    for (size_t i = 0; static_image.active && i < static_image.n_links; i++) {
-        const auto& l = static_image.links[i];
-        if (l.Kind() != PatchInformation::FLAGS_PAGE) {
-            note_entry(l.target, l.Kind(), static_image.code_begin + l.site_off, 0);
-        }
-    }
-    std::unordered_set<u64> persistable_heads;
     for (const auto& [loc, bd] : all_blocks) {
-        const u64 at = reinterpret_cast<u64>(bd.entrypoint);
-        if (const A64::LocationDescriptor desc{loc}; bd.persistable && desc.LoopHead() == desc.PC() && at >= begin_u + base_off && at + bd.size <= end_u) {
-            persistable_heads.insert(loc.Value());
-        }
-    }
-    const auto lacks_its_loop = [&](IR::LocationDescriptor loc, const BlockDescriptor& bd) {
-        const u64 at = reinterpret_cast<u64>(bd.entrypoint);
-        const auto it = goes_into_loop.lower_bound(at);
-        return !A64::LocationDescriptor{loc}.LoopHead() && it != goes_into_loop.end() && it->first < at + bd.size && !persistable_heads.count(it->second);
-    };
-    for (const auto& [loc, bd] : all_blocks) {
-        if (!bd.persistable || lacks_its_loop(loc, bd)) {
+        if (!bd.persistable) {
             continue;
         }
         const PersistEntry e{loc.Value(), bd.entrypoint, bd.size};
@@ -1634,7 +1614,7 @@ void A64EmitX64::SetConstantPoolRegion(const std::vector<u8>& pool, size_t regio
                 std::memcpy(merged.data() + i, live + i, 16);
             }
         }
-        code.RestoreConstantPool(merged.data(), n);
+        code.RestoreConstantPool(merged.data(), n, true);
     }
     code.SetConstantPoolInsertionOffset(region_off);
     code.DisableWriting();
@@ -1686,13 +1666,11 @@ std::vector<u8> A64EmitX64::ReadPersistentPool(const std::string& path) {
 }
 
 namespace {
-// x86Sim Speed 9: the prelude (dispatcher, terminal handlers, ~7,700 fastmem fallback thunks: ~3.8 MB, ~1.8 MB of it
-// written) is byte-identical in every process with the same layout, yet each kept a private copy (~46 MB over one sim's
-// ~26 image processes). Content-addressed <aot>.prelude.<hash>: the first process publishes its bytes, the others map
-// the file MAP_PRIVATE over their identical copy (a page written later becomes private again). Layout differences (the
-// FastDispatch mask of apps vs daemons, a table that missed its fixed address) just give another file or no sharing.
+// The image's constants: the same bytes in every process with it. Content-addressed <aot>.prelude.<hash>: the first process publishes
+// them, the others map the file MAP_PRIVATE over their copy (a page written later becomes private again).
 // X86SIM_A64_PRELUDE_SHARE=0 turns it off.
-void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
+void ShareConstants(const std::string& aot_path, const BlockOfCode& code) {
+    const u64 lo = reinterpret_cast<u64>(code.getCode()), hi = (reinterpret_cast<u64>(code.GetConstantPoolData()) + code.GetConstantPoolUsedBytes()) & ~u64(0xFFF);
     if (hi <= lo || (std::getenv("X86SIM_A64_PRELUDE_SHARE") && std::atoi(std::getenv("X86SIM_A64_PRELUDE_SHARE")) == 0)) {
         return;
     }
@@ -2102,7 +2080,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                      std::fread(pool_bytes.data(), 1, hdr.const_pool_used, f) == hdr.const_pool_used;
                 if (ok) {
                     code.EnableWriting();
-                    code.RestoreConstantPool(pool_bytes.data(), static_cast<size_t>(hdr.const_pool_used));
+                    code.RestoreConstantPool(pool_bytes.data(), static_cast<size_t>(hdr.const_pool_used), !shared_image);  // (a process with an image translates little itself)
                     code.DisableWriting();
                 }
             }
@@ -2112,7 +2090,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                 std::fclose(f);
                 patch_information.clear();
                 ClearFastDispatchTable();
-                SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u);
+                ShareConstants(path, code);
                 return static_image.n_blocks;
             }
             static_image.Reset();
@@ -2195,7 +2173,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             return 0;
         }
         // Pool lives in the writable prelude (allocated before PreludeComplete); safe to fill now.
-        code.RestoreConstantPool(pool_bytes.data(), static_cast<size_t>(hdr.const_pool_used));
+        code.RestoreConstantPool(pool_bytes.data(), static_cast<size_t>(hdr.const_pool_used), !shared_image);  // (a process with an image translates little itself)
         if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
             std::fprintf(stderr, "a64jitcache: restored const_pool %llu bytes\n",
                          static_cast<unsigned long long>(hdr.const_pool_used));
@@ -2495,7 +2473,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     }
     ClearFastDispatchTable();
     if (!map_path.empty()) {
-        SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u);
+        ShareConstants(path, code);
     }
     return loaded;
 }

@@ -60,7 +60,6 @@ public:
         l.loop = static_cast<u16>((pc - head) / 4 + 1);
         return l;
     }
-    LocationDescriptor OutsideLoop() const { return SetPC(pc); }
 
     bool operator==(const LocationDescriptor& o) const {
         return std::tie(pc, fpcr, single_stepping, loop) == std::tie(o.pc, o.fpcr, o.single_stepping, o.loop);
