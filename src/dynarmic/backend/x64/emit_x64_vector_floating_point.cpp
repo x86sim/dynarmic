@@ -477,6 +477,14 @@ void EmitThreeOpVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
         return;
     }
     if constexpr (is_legacy_and_vex<Function> && std::is_same_v<Indexer<u32>, DefaultIndexer<u32>>) {
+        if (ctx.nan_traps && inst->GetArg(2).GetU1()) {
+            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+            const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(args[0]), op2 = ctx.reg_alloc.UseXmm(args[1]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ResultXmm({op1, op2});
+            (code.*fn.vex)(result, op1, op2);
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
         if (code.HasHostFeature(HostFeature::AVX) && inst->GetArg(2).GetU1() && !ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
             EmitJoinedVectorOperation<fsize>(code, ctx, inst);
             return;
@@ -2601,13 +2609,33 @@ void EmitX64::EmitFPVectorRSqrtStepFused64(EmitContext& ctx, IR::Inst* inst) {
     EmitRSqrtStepFused<64>(code, ctx, inst);
 }
 
+// See EmitContext::nan_traps
+template<size_t fsize>
+static bool EmitTrappingVectorSqrt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    if (!ctx.nan_traps || !inst->GetArg(1).GetU1()) {
+        return false;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ResultXmm({operand});
+    FCODE(vsqrtp)(result, operand);
+    ctx.reg_alloc.DefineValue(inst, result);
+    return true;
+}
+
 void EmitX64::EmitFPVectorSqrt32(EmitContext& ctx, IR::Inst* inst) {
+    if (EmitTrappingVectorSqrt<32>(code, ctx, inst)) {
+        return;
+    }
     EmitTwoOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, [this](const Xbyak::Xmm& result, const Xbyak::Xmm& operand) {
         code.sqrtps(result, operand);
     });
 }
 
 void EmitX64::EmitFPVectorSqrt64(EmitContext& ctx, IR::Inst* inst) {
+    if (EmitTrappingVectorSqrt<64>(code, ctx, inst)) {
+        return;
+    }
     EmitTwoOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, [this](const Xbyak::Xmm& result, const Xbyak::Xmm& operand) {
         code.sqrtpd(result, operand);
     });

@@ -258,6 +258,7 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
         frontend/A64/translate/impl/system_flag_manipulation.cpp
         interface/A64/a64.h
         interface/A64/config.h
+        interface/A64/nan_trap.h
         ir/opt/a64_callback_config_pass.cpp
         ir/opt/a64_get_set_elimination_pass.cpp
         ir/opt/a64_merge_interpret_blocks.cpp
@@ -342,6 +343,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
             backend/x64/a64_loop_map.cpp
             backend/x64/a64_loop_map.h
             backend/x64/a64_interface.cpp
+            backend/x64/nan_trap.cpp
             backend/x64/a64_jitstate.cpp
             backend/x64/a64_jitstate.h
         )

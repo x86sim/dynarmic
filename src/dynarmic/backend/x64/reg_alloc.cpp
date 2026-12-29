@@ -531,6 +531,29 @@ Xbyak::Reg64 RegAlloc::ResultGpr() {
     return ScratchGpr();
 }
 
+Xbyak::Xmm RegAlloc::ResultXmm(std::initializer_list<Xbyak::Xmm> operands) {
+    const auto take = [this](HostLoc loc) {
+        LocInfo(loc).Overwrite();
+        return HostLocToXmm(loc);
+    };
+    if (result_hint && HostLocIsXMM(*result_hint) && !std::as_const(*this).LocInfo(*result_hint).HasLaterUses()) {
+        return take(*std::exchange(result_hint, std::nullopt));
+    }
+    if (!result_hint) {
+        for (const auto& operand : operands) {
+            const HostLoc loc = LocationOf(operand);
+            const auto& info = std::as_const(*this).LocInfo(loc);
+            if (info.IsScratch()) {
+                return operand;  // a copy for this instruction
+            }
+            if (!IsPinned(loc) && !info.HasLaterUses()) {
+                return take(loc);
+            }
+        }
+    }
+    return ScratchXmm();
+}
+
 void RegAlloc::FreeAllPinned() {
     for (const Pinned& p : pinned) {
         HostLocIsXMM(p.loc) ? FreePinned(HostLocToXmm(p.loc)) : FreePinned(HostLocToReg64(p.loc));

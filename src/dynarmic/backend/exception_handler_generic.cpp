@@ -37,4 +37,7 @@ void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)>) {
     // Do nothing
 }
 
+void ExceptionHandler::SetNaNTrapCallback(std::function<void(u64)>) {
+}
+
 }  // namespace Dynarmic::Backend

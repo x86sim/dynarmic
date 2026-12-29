@@ -490,6 +490,9 @@ protected:
     u64 fastmem_faults = 0;
     std::map<u64, u64> fault_sites;
     tsl::robin_set<u64> checked_blocks;
+    // x86Sim: ... and those that look for NaNs, with the exception masked, as one of their instructions raised it often (nan_traps)
+    tsl::robin_set<u64> nan_test_blocks;
+    static constexpr u64 kTestAfterTraps = 256;
     // x86Sim Perf 1d: the image block containing a host address, without a scan of every block (OnFastmemFault).
     // The image's blocks are sorted by guest PC and a library's blocks share a slot of the code, so consecutive groups
     // of kStaticGroup blocks span narrow code ranges: [lo, hi) per group. They come with the mapped .idx (~350 KB for
@@ -507,6 +510,7 @@ protected:
     std::optional<size_t> StaticImageIndexAt(u64 off, bool dead_too);
     size_t checked_retranslations = 0;
     static constexpr u64 kCheckAfterFaults = 8;
+    void TranslateAgain(u64 rip, tsl::robin_set<u64>& blocks);
     void OnFastmemFault(u64 rip);
 public:
     /// x86Sim: the location descriptor of the block (dynamic or static image) whose code contains host address rip.

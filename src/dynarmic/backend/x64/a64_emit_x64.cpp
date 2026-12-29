@@ -78,6 +78,7 @@ A64EmitContext::A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc,
         : EmitContext(reg_alloc, block), conf(conf) {
     // Any HostCall in this block marks it non-persistable (absolute host fn/this embeds).
     reg_alloc.SetHostCallFlag(&has_host_call);
+    nan_traps = conf.nan_traps && !FPCR().DN();
 }
 
 A64::LocationDescriptor A64EmitContext::Location() const {
@@ -147,6 +148,17 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         OnFastmemFault(rip_);
         return FastmemCallback(rip_);
     });
+    if (conf.nan_traps) {
+        exception_handler.SetNaNTrapCallback([this](u64 rip) {
+            std::unique_lock lock{shared_mutex, std::defer_lock};
+            if (this->conf.shared_translations) {
+                lock.lock();
+            }
+            if ((fault_sites.size() < 65536 || fault_sites.count(rip)) && ++fault_sites[rip] == kTestAfterTraps) {
+                TranslateAgain(rip, nan_test_blocks);
+            }
+        });
+    }
 }
 
 // x86Sim RAM 3: unchecked fastmem faults on an address above 47 bits (Swift's tagged _StringObject pointers,
@@ -159,9 +171,13 @@ void A64EmitX64::OnFastmemFault(u64 rip) {
     if (fault_sites.size() >= 65536 && !fault_sites.count(rip)) {
         return;
     }
-    if (++fault_sites[rip] != kCheckAfterFaults || !FastmemUnchecked(conf)) {
-        return;
+    if (++fault_sites[rip] == kCheckAfterFaults && FastmemUnchecked(conf)) {
+        TranslateAgain(rip, checked_blocks);
     }
+}
+
+// Translates the block that rip is in again when it runs next, as one of `blocks`
+void A64EmitX64::TranslateAgain(u64 rip, tsl::robin_set<u64>& blocks) {
     const std::optional<u64> loc = BlockContaining(rip);
     if (!loc || (conf.inline_objc_msgsend && A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC() == conf.inline_objc_msgsend)) {
         return;
@@ -175,13 +191,13 @@ void A64EmitX64::OnFastmemFault(u64 rip) {
         }
         return;
     }
-    if (!checked_blocks.insert(*loc).second) {
+    if (!blocks.insert(*loc).second) {
         return;
     }
     checked_retranslations++;
     if (static const bool log = std::getenv("X86SIM_A64_CHECKLOG") != nullptr; log) {
-        std::fprintf(stderr, "dynarmic: fastmem site %#llx faulted %llu times: block %#llx retranslated with the address check\n",
-                     (unsigned long long)rip, (unsigned long long)kCheckAfterFaults, (unsigned long long)A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC());
+        std::fprintf(stderr, "dynarmic: site %#llx faulted %llu times: block %#llx retranslated with a check\n",
+                     (unsigned long long)rip, (unsigned long long)fault_sites[rip], (unsigned long long)A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC());
     }
     InvalidateBasicBlocks({IR::LocationDescriptor{*loc}});
     for (const auto& before : JoinedBefore(IR::LocationDescriptor{*loc})) {
@@ -444,6 +460,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     A64EmitContext ctx{conf, reg_alloc, block};
     ctx.pinned_guest_regs = registers.pinned_guest_regs;
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+    const bool masks_traps = ctx.nan_traps && !nan_test_blocks.empty() && nan_test_blocks.count(block.Location().Value());
+    if (masks_traps) {
+        ctx.nan_traps = false;
+    }
     FindComputedAtUse(ctx);
     FoldAddresses(ctx);
     FindPairMoves(ctx);
@@ -580,6 +600,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
             return false;
         }();
 
+        const bool masks = masks_traps && op >= IR::Opcode::FPAbs16 && op <= IR::Opcode::FPVectorToUnsignedFixed64;
+        if (masks) {
+            code.EnterStandardASIMD();
+        }
+
         // Call the relevant Emit* member function.
         if (flags_before || !EmitInPlace(ctx, iter)) switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)            \
@@ -601,6 +626,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
             break;
         }
 
+        if (masks) {
+            code.LeaveStandardASIMD();
+        }
         ctx.reg_alloc.EndOfAllocScope();
         ctx.reg_alloc.preserve_flags = false;
         check_bit_flag_only = false;

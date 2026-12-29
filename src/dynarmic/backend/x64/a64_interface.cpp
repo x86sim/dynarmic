@@ -373,6 +373,8 @@ public:
         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
         jit_state.tpidr_el0_ptr = thread_conf.tpidr_el0;
         jit_state.tpidrro_el0_ptr = thread_conf.tpidrro_el0;
+        jit_state.nan_traps = conf.nan_traps;
+        jit_state.SetFpcr(0);
         if (conf.global_monitor) {
             jit_state.excl_address_ptr = GetExclusiveMonitorAddressPointer(conf.global_monitor, thread_conf.processor_id);
             jit_state.excl_value_ptr = GetExclusiveMonitorValuePointer(conf.global_monitor, thread_conf.processor_id);
@@ -588,6 +590,8 @@ public:
         fresh.excl_value_ptr = jit_state.excl_value_ptr;
         fresh.excl_lock_ptr = jit_state.excl_lock_ptr;
         fresh.excl_addresses_base = jit_state.excl_addresses_base;
+        fresh.nan_traps = jit_state.nan_traps;
+        fresh.SetFpcr(0);
         jit_state = fresh;  // own_excl_* live in jit_state itself, so excl_*_ptr stay valid
     }
 

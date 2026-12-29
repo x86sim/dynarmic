@@ -155,7 +155,7 @@ void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
     const IR::Inst *before = nullptr, *current = nullptr;
     // of arithmetic: how many steps it takes with those that only compute its operands
     std::vector<std::pair<const IR::Inst*, size_t>> steps;
-    const bool joins_steps = code.HasHostFeature(HostFeature::AVX) && !ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN);
+    const bool joins_steps = code.HasHostFeature(HostFeature::AVX) && !ctx.FPCR().DN() && !ctx.nan_traps && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN);
     for (const auto& inst : ctx.block) {
         before = std::exchange(current, &inst);
         const auto computes = [&](size_t arg, IR::Opcode op) {

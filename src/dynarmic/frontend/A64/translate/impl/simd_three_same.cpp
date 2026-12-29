@@ -1247,8 +1247,12 @@ bool TranslatorVisitor::FDIV_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
     const size_t esize = sz ? 64 : 32;
     const size_t datasize = Q ? 128 : 64;
 
-    const IR::U128 operand1 = V(datasize, Vn);
-    const IR::U128 operand2 = V(datasize, Vm);
+    IR::U128 operand1 = V(datasize, Vn);
+    IR::U128 operand2 = V(datasize, Vm);
+    if (datasize == 64) {  // x86Sim: not 0 / 0 above them
+        operand1 = ir.VectorBroadcastElement(64, operand1, 0);
+        operand2 = ir.VectorBroadcastElement(64, operand2, 0);
+    }
     IR::U128 result = ir.FPVectorDiv(esize, operand1, operand2);
     if (datasize == 64) {
         result = ir.VectorZeroUpper(result);

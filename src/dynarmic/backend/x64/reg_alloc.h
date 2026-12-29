@@ -188,6 +188,9 @@ public:
     /// ScratchGpr for the result of a single host instruction, which reads its operands before it writes: the hinted
     /// register even if it is one of them.
     Xbyak::Reg64 ResultGpr();
+    /// For an instruction that reads its operands before it writes its result: the hinted register or that of an operand, if nothing
+    /// reads what is there any more
+    Xbyak::Xmm ResultXmm(std::initializer_list<Xbyak::Xmm> operands);
 
     Xbyak::Reg64 ScratchGpr();
     Xbyak::Reg64 ScratchGpr(HostLoc desired_location);
