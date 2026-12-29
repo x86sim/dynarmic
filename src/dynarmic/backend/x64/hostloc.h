@@ -88,17 +88,29 @@ inline HostLoc HostLocSpill(size_t i) {
 // x86Sim: X0 to X30 in the A64JitState, behind the spill slots
 constexpr size_t FirstGuestLoc = NonSpillHostLocCount + 64;
 constexpr size_t GuestLocCount = 31;
+// ... and V0 to V31
+constexpr size_t FirstGuestVecLoc = FirstGuestLoc + GuestLocCount;
+constexpr size_t GuestVecLocCount = 32;
+constexpr size_t HostLocCount = FirstGuestVecLoc + GuestVecLocCount;
 
 inline HostLoc HostLocGuest(size_t i) {
     return static_cast<HostLoc>(FirstGuestLoc + i);
 }
 
+inline HostLoc HostLocGuestVec(size_t i) {
+    return static_cast<HostLoc>(FirstGuestVecLoc + i);
+}
+
 inline bool HostLocIsGuest(HostLoc reg) {
-    return static_cast<size_t>(reg) >= FirstGuestLoc;
+    return static_cast<size_t>(reg) >= FirstGuestLoc && static_cast<size_t>(reg) < FirstGuestVecLoc;
+}
+
+inline bool HostLocIsGuestVec(HostLoc reg) {
+    return static_cast<size_t>(reg) >= FirstGuestVecLoc;
 }
 
 inline bool HostLocIsSpill(HostLoc reg) {
-    return reg >= HostLoc::FirstSpill && !HostLocIsGuest(reg);
+    return reg >= HostLoc::FirstSpill && static_cast<size_t>(reg) < FirstGuestLoc;
 }
 
 inline size_t HostLocBitWidth(HostLoc loc) {
@@ -110,6 +122,8 @@ inline size_t HostLocBitWidth(HostLoc loc) {
         return 128;
     if (HostLocIsGuest(loc))
         return 64;
+    if (HostLocIsGuestVec(loc))
+        return 128;
     if (HostLocIsFlag(loc))
         return 1;
     UNREACHABLE();

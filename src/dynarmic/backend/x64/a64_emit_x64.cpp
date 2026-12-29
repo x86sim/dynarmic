@@ -575,6 +575,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
         }
 
         reg_alloc.result_hint = ResultHint(block, iter);
+        reg_alloc.SetPosition(block, *inst);
 
         // The host flags of a result last as long as what follows only moves values, which it does without xor then
         if (flags_of_result) {
@@ -3567,6 +3568,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
     code.movd(result, addr);
     ctx.reg_alloc.DefineValue(inst, result);
+    ctx.reg_alloc.SetHome(result, vec, 32);
     ctx.upper_zero.emplace_back(inst, 32);
 }
 
@@ -3603,6 +3605,7 @@ void A64EmitX64::EmitA64GetQ(A64EmitContext& ctx, IR::Inst* inst) {
     }
     code.movaps(result, addr);
     ctx.reg_alloc.DefineValue(inst, result);
+    ctx.reg_alloc.SetHome(result, vec, 128);
 }
 
 void A64EmitX64::EmitA64GetSP(A64EmitContext& ctx, IR::Inst* inst) {
@@ -3821,12 +3824,23 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
+    ctx.reg_alloc.FreeStored(vec);
+    if (ctx.IsUpperZero(inst->GetArg(1), 32) && args[1].IsInXmm()) {
+        const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[1]);
+        code.movaps(addr, value);
+        ctx.reg_alloc.SetHome(value, vec, 128);
+        return;
+    }
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
     const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
-    // TODO: Optimize
-    code.pxor(tmp, tmp);
-    code.movss(tmp, to_store);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vinsertps(tmp, to_store, to_store, 0b00001110);
+    } else {
+        code.pxor(tmp, tmp);
+        code.movss(tmp, to_store);
+    }
     code.movaps(addr, tmp);
+    ctx.reg_alloc.SetHome(to_store, vec, 32);
 }
 
 void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
@@ -3837,12 +3851,18 @@ void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
-    const Xbyak::Xmm to_store = ctx.reg_alloc.UseScratchXmm(args[1]);
-    const bool has_zeros = !inst->GetArg(1).IsImmediate() && inst->GetArg(1).GetInst()->GetOpcode() == IR::Opcode::VectorZeroUpper;  // as TranslatorVisitor::V makes them
-    if (!has_zeros) {
-        code.movq(to_store, to_store);
+    ctx.reg_alloc.FreeStored(vec);
+    const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[1]);
+    const bool has_zeros = !inst->GetArg(1).IsImmediate() && (inst->GetArg(1).GetInst()->GetOpcode() == IR::Opcode::VectorZeroUpper || ctx.IsUpperZero(inst->GetArg(1), 64));
+    if (has_zeros) {
+        code.movaps(addr, value);
+        ctx.reg_alloc.SetHome(value, vec, 128);
+        return;
     }
+    const Xbyak::Xmm to_store = ctx.reg_alloc.ScratchXmm();
+    code.HasHostFeature(HostFeature::AVX) ? code.vmovq(to_store, value) : code.movq(to_store, value);
     code.movaps(addr, to_store);
+    ctx.reg_alloc.SetHome(value, vec, 64);
 }
 
 void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
@@ -3853,8 +3873,10 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
+    ctx.reg_alloc.FreeStored(vec);
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
     code.movaps(addr, to_store);
+    ctx.reg_alloc.SetHome(to_store, vec, 128);
 }
 
 void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {

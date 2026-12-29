@@ -4,6 +4,7 @@
  */
 
 #include "dynarmic/backend/x64/reg_alloc.h"
+#include "dynarmic/ir/basic_block.h"
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +16,7 @@
 #include <mcl/bit_cast.hpp>
 #include <xbyak/xbyak.h>
 
+#include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/abi.h"
 #include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/backend/x64/verbose_debugging_output.h"
@@ -278,7 +280,7 @@ RegAlloc::RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::s
         , pinned(pinned)
         , hostloc_info(locations)
         , code(code) {
-    hostloc_info.resize(FirstGuestLoc + GuestLocCount);
+    hostloc_info.resize(HostLocCount);
     ForgetHomes();
 }
 
@@ -357,26 +359,36 @@ bool RegAlloc::DefineStored(IR::Inst* inst, size_t guest) {
     return true;
 }
 
-void RegAlloc::ForgetHome(size_t guest) {
-    for (size_t i = 0; i < 16; i++) {
-        if (hostloc_info[i].home == guest) {
+constexpr size_t kRegisters = static_cast<size_t>(HostLoc::XMM15) + 1;
+
+void RegAlloc::SetHome(HostLoc loc, HostLoc home, size_t bits) {
+    HostLocInfo& info = LocInfo(loc);
+    if (info.GetMaxBitWidth() <= bits) {
+        info.home = home;
+        info.home_bits = static_cast<std::uint8_t>(bits);
+    }
+}
+
+void RegAlloc::ForgetHome(HostLoc home) {
+    for (size_t i = 0; i < kRegisters; i++) {
+        if (hostloc_info[i].home == home) {
             hostloc_info[i].home.reset();
         }
     }
 }
 
 void RegAlloc::ForgetHomes() {
-    for (size_t i = 0; i < 16; i++) {
+    for (size_t i = 0; i < kRegisters; i++) {
         hostloc_info[i].home.reset();
     }
 }
 
-// Whether what is in the register is in the JitState too, and is taken from there from now on
+// Whether what is in the register is in memory too, and is taken from there from now on
 bool RegAlloc::GoHome(HostLoc loc) {
-    if (!HostLocIsGPR(loc) || !LocInfo(loc).home || in_host_call) {
+    if (!LocInfo(loc).home || in_host_call) {
         return false;
     }
-    const HostLoc home = HostLocGuest(*LocInfo(loc).home);
+    const HostLoc home = *LocInfo(loc).home;
     if (!LocInfo(home).IsEmpty()) {
         return false;
     }
@@ -386,19 +398,31 @@ bool RegAlloc::GoHome(HostLoc loc) {
 }
 
 void RegAlloc::FreeStored(size_t guest) {
-    ForgetHome(guest);
-    const HostLoc loc = HostLocGuest(guest);
+    FreeStored(HostLocGuest(guest), gpr_order);
+}
+
+void RegAlloc::FreeStored(A64::Vec vec) {
+    FreeStored(HostLocGuestVec(static_cast<size_t>(vec)), xmm_order);
+}
+
+void RegAlloc::FreeStored(HostLoc loc, std::span<const HostLoc> order) {
+    ForgetHome(loc);
     if (!LocInfo(loc).HasLaterUses()) {
         return;
     }
-    if (AllLocked(gpr_order)) {
+    if (AllLocked(order)) {
         const HostLoc slot = FindFreeSpill();
-        code.push(GuestToOpArg(loc));
-        code.pop(code.qword[SpillToOpArg(slot).getRegExp()]);
+        if (HostLocIsGuestVec(loc)) {
+            MAYBE_AVX(movaps, Xbyak::util::xmm0, GuestVecToOpArg(loc, 128));
+            MAYBE_AVX(movaps, SpillToOpArg(slot), Xbyak::util::xmm0);
+        } else {
+            code.push(GuestToOpArg(loc));
+            code.pop(code.qword[SpillToOpArg(slot).getRegExp()]);
+        }
         LocInfo(slot) = std::exchange(LocInfo(loc), {});
         return;
     }
-    const HostLoc to = SelectARegister(gpr_order);
+    const HostLoc to = SelectARegister(order);
     MoveOutOfTheWay(to);
     Move(to, loc);
     LocInfo(to).home.reset();
@@ -408,6 +432,9 @@ void RegAlloc::FreeAllStored() {
     ForgetHomes();
     for (size_t guest = 0; guest < GuestLocCount; guest++) {
         FreeStored(guest);
+    }
+    for (size_t vec = 0; vec < GuestVecLocCount; vec++) {
+        FreeStored(static_cast<A64::Vec>(vec));
     }
 }
 
@@ -834,7 +861,7 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
 }
 
 static_assert(FirstGuestLoc == NonSpillHostLocCount + SpillCount);
-static_assert(FirstGuestLoc + GuestLocCount <= 192, "RegAlloc::scope_dirty holds 192 locations");
+static_assert(HostLocCount <= 192, "RegAlloc::scope_dirty holds 192 locations");
 
 // A guest register comes back to loc, where the result of the instruction may be
 void RegAlloc::MakeRoomFor(HostLoc loc) {
@@ -886,6 +913,43 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
     }
 }
 
+// Of registers that all have values: the one whose value the instructions from here on need last. One that is in memory too makes room
+// without a store, so it does although it is needed a little sooner.
+HostLoc RegAlloc::NeededLast(std::span<const HostLoc> candidates) const {
+    constexpr size_t kFar = 48;
+    std::array<size_t, NonSpillHostLocCount> at;
+    at.fill(kFar);
+    size_t left = candidates.size();
+    for (size_t i = 0; i < candidates.size(); i++) {
+        if (LocInfo(candidates[i]).IsReferenced()) {
+            at[i] = 0;
+            left--;
+        }
+    }
+    auto it = std::next(IR::Block::iterator{*position});
+    for (size_t far = 1; far < kFar && left > 1 && it != block->end(); far++, ++it) {
+        for (size_t a = 0; a < it->NumArgs(); a++) {
+            const IR::Value v = it->GetArg(a);
+            if (v.IsEmpty() || v.IsImmediate()) {
+                continue;
+            }
+            const auto found = std::find_if(candidates.begin(), candidates.end(), [&](HostLoc loc) { return LocInfo(loc).ContainsValue(v.GetInst()); });
+            if (found != candidates.end() && at[static_cast<size_t>(found - candidates.begin())] == kFar) {
+                at[static_cast<size_t>(found - candidates.begin())] = far;
+                left--;
+            }
+        }
+    }
+    size_t best = 0;
+    const auto score = [&](size_t i) { return at[i] * 2 + (LocInfo(candidates[i]).home ? at[i] + 1 : 0); };
+    for (size_t i = 1; i < candidates.size(); i++) {
+        if (score(i) > score(best)) {
+            best = i;
+        }
+    }
+    return candidates[best];
+}
+
 HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) const {
     // x86Sim: the candidates on the stack (a vector was allocated on every pick). The same std::partition calls on
     // the same sequence, so the same register is picked (std::partition is not stable: the order matters).
@@ -900,12 +964,12 @@ HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) co
     });
     ASSERT_MSG(allocated_locs != begin, "All candidate registers have already been allocated");
 
-    // Selects the best location out of the available locations.
-    // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
-
     const auto empty_end = std::partition(begin, allocated_locs, [this](auto loc) {
         return this->LocInfo(loc).IsEmpty();
     });
+    if (empty_end == begin && allocated_locs - begin > 1 && position) {
+        return NeededLast({begin, allocated_locs});
+    }
 
     // x86Sim: a constant is left alone as long as there is another one
     const auto it = std::find_if(begin, empty_end, [this](auto loc) { return !HostLocIsGPR(loc) || !constants[static_cast<size_t>(loc)]; });
@@ -998,9 +1062,8 @@ void RegAlloc::Move(HostLoc to, HostLoc from) {
     ForgetConstant(to);
 
     LocInfo(to) = std::exchange(LocInfo(from), {});
-    if (HostLocIsGuest(from) && HostLocIsGPR(to)) {
-        LocInfo(to).home = static_cast<std::uint8_t>(static_cast<size_t>(from) - FirstGuestLoc);
-        LocInfo(to).home_bits = static_cast<std::uint8_t>(bit_width);
+    if (!HostLocIsRegister(from) && HostLocIsRegister(to)) {
+        SetHome(to, from, bit_width);
     }
 }
 
@@ -1083,7 +1146,7 @@ void RegAlloc::SpillRegister(HostLoc loc) {
 HostLoc RegAlloc::FindFreeSpill() const {
     for (size_t i = static_cast<size_t>(HostLoc::FirstSpill); i < FirstGuestLoc; i++) {
         const auto loc = static_cast<HostLoc>(i);
-        if (LocInfo(loc).IsEmpty()) {
+        if (LocInfo(loc).IsEmpty() && std::none_of(hostloc_info.begin(), hostloc_info.begin() + kRegisters, [loc](const HostLocInfo& info) { return info.home == loc; })) {
             return loc;
         }
     }
@@ -1184,6 +1247,18 @@ void RegAlloc::EmitMove(size_t bit_width, HostLoc to, HostLoc from) {
         } else {
             MAYBE_AVX(movd, HostLocToXmm(to), GuestToOpArg(from));
         }
+    } else if (HostLocIsXMM(to) && HostLocIsGuestVec(from)) {
+        const Xbyak::Address address = GuestVecToOpArg(from, bit_width);
+        if (bit_width == 128) {
+            MAYBE_AVX(movaps, HostLocToXmm(to), address);
+        } else if (bit_width == 64) {
+            MAYBE_AVX(movsd, HostLocToXmm(to), address);
+        } else {
+            MAYBE_AVX(movss, HostLocToXmm(to), address);
+        }
+    } else if (HostLocIsGPR(to) && HostLocIsGuestVec(from)) {
+        ASSERT(bit_width != 128);
+        code.mov(bit_width == 64 ? HostLocToReg64(to) : Xbyak::Reg{HostLocToReg64(to).cvt32()}, GuestVecToOpArg(from, bit_width));
     } else if (HostLocIsSpill(to) && HostLocIsGPR(from)) {
         ASSERT(bit_width != 128);
         if (bit_width == 64) {
@@ -1209,6 +1284,12 @@ void RegAlloc::EmitExchange(HostLoc a, HostLoc b) {
 Xbyak::Address RegAlloc::GuestToOpArg(HostLoc loc) {
     ASSERT(HostLocIsGuest(loc));
     return code.qword[Xbyak::util::r15 + code.GetJitStateInfo().offsetof_reg + (static_cast<size_t>(loc) - FirstGuestLoc) * sizeof(u64)];
+}
+
+Xbyak::Address RegAlloc::GuestVecToOpArg(HostLoc loc, size_t bit_width) {
+    ASSERT(HostLocIsGuestVec(loc));
+    const auto address = Xbyak::util::r15 + JSO(vec) + (static_cast<size_t>(loc) - FirstGuestVecLoc) * 16;
+    return bit_width == 128 ? code.xword[address] : bit_width == 64 ? code.qword[address] : code.dword[address];
 }
 
 Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) {
