@@ -103,6 +103,10 @@ public:
         static constexpr J j[16] = {&X::jo, &X::jno, &X::jb, &X::jae, &X::je, &X::jne, &X::jbe, &X::ja, &X::js, &X::jns, &X::jp, &X::jnp, &X::jl, &X::jge, &X::jle, &X::jg};
         (this->*j[cc])(label, type);
     }
+    void SETCC(int cc, const Xbyak::Reg8& to) {
+        (this->*std::array{&Xbyak::CodeGenerator::seto, &Xbyak::CodeGenerator::setno, &Xbyak::CodeGenerator::setb, &Xbyak::CodeGenerator::setae, &Xbyak::CodeGenerator::sete, &Xbyak::CodeGenerator::setne, &Xbyak::CodeGenerator::setbe, &Xbyak::CodeGenerator::seta,
+                           &Xbyak::CodeGenerator::sets, &Xbyak::CodeGenerator::setns, &Xbyak::CodeGenerator::setp, &Xbyak::CodeGenerator::setnp, &Xbyak::CodeGenerator::setl, &Xbyak::CodeGenerator::setge, &Xbyak::CodeGenerator::setle, &Xbyak::CodeGenerator::setg}[static_cast<size_t>(cc)])(to);
+    }
     void CMOVCC(int cc, const Xbyak::Reg& to, const Xbyak::Operand& from) {
         using C = void (BlockOfCode::*)(const Xbyak::Reg&, const Xbyak::Operand&);
         using X = BlockOfCode;

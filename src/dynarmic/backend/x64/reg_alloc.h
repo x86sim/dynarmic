@@ -152,6 +152,7 @@ public:
     /// The value is only there, and the current instruction is the last to use it
     bool IsStored(const Argument& arg) const;
     bool IsStoredIn(const Argument& arg, size_t guest) const;
+    bool IsStoredIn(const IR::Inst* value, size_t guest) const { return ValueLocation(value) == HostLocGuest(guest); }
     /// For a value that nothing reads
     void DefineUnread(IR::Inst* inst);
     bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;

@@ -20,6 +20,8 @@ namespace {
 
 using namespace Xbyak::util;
 
+constexpr int kZeroValue = 4;  // of write_fallbacks, in place of a value's register: zero (rsp never has a value)
+
 constexpr size_t page_bits = 12;
 constexpr size_t page_size = 1 << page_bits;
 constexpr size_t page_mask = (1 << page_bits) - 1;

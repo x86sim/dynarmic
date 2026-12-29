@@ -45,9 +45,11 @@ void A64StubLinkPass(IR::Block& block, A64::UserCallbacks* cb) {
         return;
 
     A64::IREmitter ir{block};
-    ir.SetInsertionPointAfter(set_pc);
     const IR::U64 loaded{IR::Value{load}};
-    ir.SetCheckBit(ir.IsZero(IR::U64{ir.Sub(loaded, ir.Imm64(*target))}));
+    ir.SetInsertionPointBefore(set_pc);
+    const IR::U1 same = ir.IsZero(IR::U64{ir.Sub(loaded, ir.Imm64(*target))});
+    ir.SetInsertionPointAfter(set_pc);
+    ir.SetCheckBit(same);
 
     const auto here = A64::LocationDescriptor{block.Location()};
     block.ReplaceTerminal(IR::Term::CheckBit{IR::Term::LinkBlock{here.SetPC(*target)}, IR::Term::FastDispatchHint{}});

@@ -124,7 +124,9 @@ static bool OnlyAdds(const IR::Inst& add) {
 }
 
 void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
+    const IR::Inst *before = nullptr, *current = nullptr;
     for (const auto& inst : ctx.block) {
+        before = std::exchange(current, &inst);
         const auto computes = [&](size_t arg, IR::Opcode op) {
             if (inst.GetArg(arg).IsImmediate()) {
                 return false;
@@ -148,10 +150,171 @@ void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
                 ctx.computed_at_use.push_back(inst.GetArg(0).GetInst());
             }
             break;
+        case IR::Opcode::SignExtendByteToWord:
+        case IR::Opcode::SignExtendByteToLong:
+        case IR::Opcode::ZeroExtendByteToWord:
+        case IR::Opcode::ZeroExtendByteToLong:
+            if (computes(0, IR::Opcode::LeastSignificantByte)) {
+                ctx.computed_at_use.push_back(inst.GetArg(0).GetInst());
+            }
+            break;
+        case IR::Opcode::SignExtendHalfToWord:
+        case IR::Opcode::SignExtendHalfToLong:
+        case IR::Opcode::ZeroExtendHalfToWord:
+        case IR::Opcode::ZeroExtendHalfToLong:
+            if (computes(0, IR::Opcode::LeastSignificantHalf)) {
+                ctx.computed_at_use.push_back(inst.GetArg(0).GetInst());
+            }
+            break;
+        case IR::Opcode::A64SetPC:  // of a guarded link (A64StubLinkPass): the IsZero before it only sets the flag
+            if (OnlyBeforeCheckBit(ctx, &inst)) {
+                const IR::Value bit = ctx.block.back().GetArg(0);
+                if (bit.IsImmediate() || bit.GetInst() != before || before->GetOpcode() != IR::Opcode::IsZero64 || before->UseCount() != 1) {
+                    break;
+                }
+                const IR::Value of = bit.GetInst()->GetArg(0);
+                if (!of.IsImmediate() && of.GetInst()->GetOpcode() == IR::Opcode::Sub64 && of.GetInst()->UseCount() == 1 && !of.GetInst()->GetArg(0).IsImmediate() && of.GetInst()->GetArg(1).IsImmediate() &&
+                    of.GetInst()->GetArg(2).IsImmediate() && of.GetInst()->GetArg(2).GetU1()) {
+                    ctx.computed_at_use.push_back(of.GetInst());
+                }
+            }
+            break;
         default:
             break;
         }
     }
+}
+
+// Prologues and epilogues save and restore pairs of callee-saved registers. Those that have no host register are moved between the
+// guest's stack and the JitState by 16 bytes: LDP / STP of the thread's own stack only (STP_LDP_gen makes two accesses of those), as
+// other code writes and reads the halves one by one, which 16 bytes would have to wait for.
+void A64EmitX64::FindPairMoves(A64EmitContext& ctx) {
+    ctx.pair_moves.clear();
+    if (!ctx.folds_addresses || !code.HasHostFeature(HostFeature::AVX) || !do_not_fastmem.empty() || conf.check_halt_on_memory_access) {
+        return;
+    }
+    struct Access {
+        const IR::Inst* inst;
+        const IR::Inst* base;
+        s64 disp;
+    };
+    const auto access = [&](const IR::Inst& i, size_t acc) -> std::optional<Access> {
+        const IR::Value a = i.GetArg(1);
+        if (a.IsImmediate() || IsOrdered(i.GetArg(acc).GetAccType()) || ctx.ComputedAtUse(a)) {
+            return std::nullopt;
+        }
+        if (ctx.IsFoldedAdd(a.GetInst())) {
+            const IR::Value base = a.GetInst()->GetArg(0);
+            return base.IsImmediate() ? std::nullopt : std::optional{Access{&i, base.GetInst(), ctx.FoldedDisp(a)}};
+        }
+        return Access{&i, a.GetInst(), 0};
+    };
+    // x19 to x28 without a host register
+    const auto reg_of = [&](const IR::Inst* i) -> std::optional<size_t> {
+        const size_t r = static_cast<size_t>(i->GetArg(0).GetA64RegRef());
+        return r >= 19 && r <= 28 && !PinnedHost(static_cast<int>(r)) ? std::optional{r} : std::nullopt;
+    };
+    const auto add = [&](const Access& a, size_t ra, const Access& b, size_t rb, const IR::Inst* set_a, const IR::Inst* set_b) {
+        const Access &lo = a.disp < b.disp ? a : b;
+        const size_t r_lo = a.disp < b.disp ? ra : rb, r_hi = a.disp < b.disp ? rb : ra;
+        if (a.base != b.base || std::abs(a.disp - b.disp) != 8 || (r_lo + 1 != r_hi && r_hi + 1 != r_lo)) {
+            return;
+        }
+        ctx.pair_moves.push_back({a.inst, b.inst, {set_a, set_b}, std::min(ra, rb), ra, r_lo > r_hi, static_cast<s32>(lo.disp)});
+    };
+    std::optional<Access> before;  // the access before this one, with only additions between
+    size_t before_reg = 0;
+    const IR::Inst* before_set = nullptr;
+    for (auto it = ctx.block.begin(); it != ctx.block.end(); ++it) {
+        switch (it->GetOpcode()) {
+        case IR::Opcode::A64WriteMemory64: {
+            const IR::Value v = it->GetArg(2);
+            const auto a = !v.IsImmediate() && v.GetInst()->GetOpcode() == IR::Opcode::A64GetX ? access(*it, 3) : std::nullopt;
+            const auto r = a ? reg_of(v.GetInst()) : std::nullopt;
+            if (before && r && before->inst->GetOpcode() == IR::Opcode::A64WriteMemory64) {
+                add(*before, before_reg, *a, *r, nullptr, nullptr);
+                before.reset();
+            } else {
+                before = r ? a : std::nullopt;
+                before_reg = r.value_or(0);
+            }
+            break;
+        }
+        case IR::Opcode::A64ReadMemory64: {
+            const auto set = std::next(it);
+            const auto a = it->UseCount() == 1 && set != ctx.block.end() && set->GetOpcode() == IR::Opcode::A64SetX && !set->GetArg(1).IsImmediate() && set->GetArg(1).GetInst() == &*it ? access(*it, 2) : std::nullopt;
+            const auto r = a ? reg_of(&*set) : std::nullopt;
+            if (before && r && before->inst->GetOpcode() == IR::Opcode::A64ReadMemory64) {
+                add(*before, before_reg, *a, *r, before_set, &*set);
+                before.reset();
+            } else {
+                before = r ? a : std::nullopt;
+                before_reg = r.value_or(0);
+                before_set = &*set;
+            }
+            if (r) {
+                it = set;
+            }
+            break;
+        }
+        case IR::Opcode::Add64:
+        case IR::Opcode::A64GetX:
+        case IR::Opcode::A64GetSP:
+            break;
+        default:
+            before.reset();
+            break;
+        }
+    }
+}
+
+// Whether inst was done with its pair, or needs nothing any more.
+bool A64EmitX64::EmitPairMove(A64EmitContext& ctx, IR::Inst* inst, bool read) {
+    auto* const pair = ctx.PairMoveOf(inst);
+    // (a value that is stored may be older than what its register has now)
+    if (!pair || (inst == pair->second && !pair->done) ||
+        (inst == pair->first && !read && !(ctx.reg_alloc.IsStoredIn(pair->first->GetArg(2).GetInst(), pair->first_reg) && ctx.reg_alloc.IsStoredIn(pair->second->GetArg(2).GetInst(), 2 * pair->low + 1 - pair->first_reg)))) {
+        return false;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (inst == pair->second) {
+        if (read) {
+            ctx.reg_alloc.DefineUnread(inst);
+        }
+        return true;
+    }
+    const Xbyak::Address state = xword[r15 + JSO(reg) + sizeof(u64) * pair->low];
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);  // of a folded add: the base's register
+    const Xbyak::Xmm both = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Address memory = xword[vaddr + pair->disp];
+    const auto move = [&](const Xbyak::Xmm& to, const Xbyak::Address& from) { pair->swapped ? code.vpermilpd(to, from, 1) : code.vmovups(to, from); };
+    const u64 fallback = mcl::bit_cast<u64>((read ? read_fallbacks : write_fallbacks)[std::make_tuple(false, size_t{128}, vaddr.getIdx(), both.getIdx())]);
+    if (read) {
+        const u64 at = code.getCurr<u64>();
+        move(both, memory);
+        const u64 behind = code.getCurr<u64>();
+        ctx.reg_alloc.FreeStored(pair->low);
+        ctx.reg_alloc.FreeStored(pair->low + 1);
+        code.vmovaps(state, both);
+        if (pair->swapped) {  // the callback's value has the order of the memory
+            ctx.deferred_emits.emplace_back([=, this] {
+                const u64 swap = code.getCurr<u64>();
+                code.vpermilpd(both, both, 1);
+                code.jmp(reinterpret_cast<const void*>(behind), code.T_NEAR);
+                fastmem_patch_info.emplace(at, FastmemPatchInfo{swap, fallback});
+            });
+        } else {
+            fastmem_patch_info.emplace(at, FastmemPatchInfo{behind, fallback});
+        }
+        ctx.reg_alloc.DefineUnread(inst);
+    } else {
+        move(both, state);
+        const u64 at = code.getCurr<u64>();
+        code.vmovups(memory, both);
+        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), fallback});
+    }
+    pair->done = true;
+    return true;
 }
 
 // x86Sim: address folding. An Add64(base, imm) whose every use is the address of a plain (not ordered, not exclusive)
@@ -367,6 +530,20 @@ void A64EmitX64::GenFastmemFallbacks() {
                 code.ret();
                 PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
 
+                if (value_idx == kZeroValue && !ordered) {
+                    for (const auto& [bitsize, callback] : write_callbacks) {
+                        code.align();
+                        write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                        save_all();
+                        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                        }
+                        code.xor_(code.ABI_PARAM3.cvt32(), code.ABI_PARAM3.cvt32());
+                        callback.EmitCall(code);
+                        restore_all();
+                        code.ret();
+                    }
+                }
                 if (value_idx == 4 || value_idx == 15) {
                     continue;
                 }
@@ -477,7 +654,9 @@ void A64EmitX64::EmitA64ReadMemory32(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64ReadMemory64(A64EmitContext& ctx, IR::Inst* inst) {
-    EmitMemoryRead<64, &A64::UserCallbacks::MemoryRead64>(ctx, inst);
+    if (!EmitPairMove(ctx, inst, true)) {
+        EmitMemoryRead<64, &A64::UserCallbacks::MemoryRead64>(ctx, inst);
+    }
 }
 
 void A64EmitX64::EmitA64ReadMemory128(A64EmitContext& ctx, IR::Inst* inst) {
@@ -497,7 +676,9 @@ void A64EmitX64::EmitA64WriteMemory32(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64WriteMemory64(A64EmitContext& ctx, IR::Inst* inst) {
-    EmitMemoryWrite<64, &A64::UserCallbacks::MemoryWrite64>(ctx, inst);
+    if (!EmitPairMove(ctx, inst, false)) {
+        EmitMemoryWrite<64, &A64::UserCallbacks::MemoryWrite64>(ctx, inst);
+    }
 }
 
 void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {

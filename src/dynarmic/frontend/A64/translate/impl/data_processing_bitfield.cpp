@@ -18,21 +18,20 @@ bool TranslatorVisitor::SBFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, 
 
     const u8 R = immr.ZeroExtend<u8>();
     const u8 S = imms.ZeroExtend<u8>();
-    const auto masks = DecodeBitMasks(N, imms, immr, false);
-    if (!masks) {
-        return ReservedValue();
-    }
-
     const size_t datasize = sf ? 64 : 32;
-    const auto src = X(datasize, Rn);
+    const IR::U32U64 src = X(datasize, Rn);
+    const auto shift = [&](size_t n) { return ir.Imm8(static_cast<u8>(n)); };
 
-    auto bot = ir.And(ir.RotateRight(src, ir.Imm8(R)), I(datasize, masks->wmask));
-    auto top = ir.ReplicateBit(src, S);
-
-    top = ir.And(top, I(datasize, ~masks->tmask));
-    bot = ir.And(bot, I(datasize, masks->tmask));
-
-    X(datasize, Rd, ir.Or(top, bot));
+    // SBFX: bits S to R; SBFIZ: bits S to 0, to the left by datasize - R
+    if (S < R && (S == 7 || S == 15 || S == 31)) {
+        const IR::U32U64 low = S == 7 ? SignExtend(ir.LeastSignificantByte(src), datasize) : S == 15 ? SignExtend(ir.LeastSignificantHalf(src), datasize) : SignExtend(ir.LeastSignificantWord(src), datasize);
+        X(datasize, Rd, ir.LogicalShiftLeft(low, shift(datasize - R)));
+        return true;
+    }
+    const size_t up = datasize - 1 - S;
+    const IR::U32U64 top = up == 0 ? src : ir.LogicalShiftLeft(src, shift(up));
+    const size_t down = S >= R ? up + R : up - (datasize - R);
+    X(datasize, Rd, down == 0 ? top : ir.ArithmeticShiftRight(top, shift(down)));
     return true;
 }
 
@@ -53,11 +52,11 @@ bool TranslatorVisitor::BFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, R
 
     const size_t datasize = sf ? 64 : 32;
     const auto dst = X(datasize, Rd);
-    const auto src = X(datasize, Rn);
+    const IR::U32U64 src = X(datasize, Rn);
 
-    const auto bot = ir.Or(ir.And(dst, I(datasize, ~masks->wmask)), ir.And(ir.RotateRight(src, ir.Imm8(R)), I(datasize, masks->wmask)));
-
-    X(datasize, Rd, ir.Or(ir.And(dst, I(datasize, ~masks->tmask)), ir.And(bot, I(datasize, masks->tmask))));
+    const u64 mask = masks->wmask & masks->tmask;
+    const IR::U32U64 rotated = R == 0 ? src : ir.RotateRight(src, ir.Imm8(R));
+    X(datasize, Rd, ir.Or(ir.And(dst, I(datasize, ~mask)), ir.And(rotated, I(datasize, mask))));
     return true;
 }
 
@@ -71,16 +70,33 @@ bool TranslatorVisitor::UBFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, 
     }
 
     const u8 R = immr.ZeroExtend<u8>();
-    const auto masks = DecodeBitMasks(N, imms, immr, false);
-    if (!masks) {
-        return ReservedValue();
-    }
-
+    const u8 S = imms.ZeroExtend<u8>();
     const size_t datasize = sf ? 64 : 32;
-    const auto src = X(datasize, Rn);
-    const auto bot = ir.And(ir.RotateRight(src, ir.Imm8(R)), I(datasize, masks->wmask));
+    const IR::U32U64 src = X(datasize, Rn);
+    const auto shift = [&](size_t n) { return ir.Imm8(static_cast<u8>(n)); };
 
-    X(datasize, Rd, ir.And(bot, I(datasize, masks->tmask)));
+    if (S >= R) {  // UBFX and LSR: bits S to R
+        const size_t width = S - R + 1;
+        if (S == datasize - 1) {
+            X(datasize, Rd, R == 0 ? src : ir.LogicalShiftRight(src, shift(R)));
+        } else if (width < 32) {
+            X(datasize, Rd, ir.And(R == 0 ? src : ir.RotateRight(src, shift(R)), I(datasize, (u64(1) << width) - 1)));
+        } else {
+            const size_t up = datasize - 1 - S;
+            X(datasize, Rd, ir.LogicalShiftRight(ir.LogicalShiftLeft(src, shift(up)), shift(up + R)));
+        }
+        return true;
+    }
+    // UBFIZ and LSL: bits S to 0, to the left
+    const size_t left = datasize - R, width = S + 1u;
+    if (width + left == datasize) {
+        X(datasize, Rd, ir.LogicalShiftLeft(src, shift(left)));
+    } else if (width <= 32) {
+        X(datasize, Rd, ir.LogicalShiftLeft(ir.And(src, I(datasize, (u64(1) << width) - 1)), shift(left)));
+    } else {
+        const size_t up = datasize - width;
+        X(datasize, Rd, ir.LogicalShiftRight(ir.LogicalShiftLeft(src, shift(up)), shift(up - left)));
+    }
     return true;
 }
 

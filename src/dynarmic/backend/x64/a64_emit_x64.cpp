@@ -161,7 +161,7 @@ void A64EmitX64::OnFastmemFault(u64 rip) {
         return;
     }
     const std::optional<u64> loc = BlockContaining(rip);
-    if (!loc || !checked_blocks.insert(*loc).second) {
+    if (!loc || (conf.inline_objc_msgsend && A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC() == conf.inline_objc_msgsend) || !checked_blocks.insert(*loc).second) {
         return;
     }
     checked_retranslations++;
@@ -375,6 +375,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
     FindComputedAtUse(ctx);
     FoldAddresses(ctx);
+    FindPairMoves(ctx);
     flag_lookahead.clear();
     x30_stored.reset();
     if (code.HostCallStack() && !ctx.IsSingleStep() && !conf.very_verbose_debugging_output) {
@@ -446,10 +447,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         // x86Sim: ... and when that SetCheckBit is the last instruction before a CheckBit terminal, the IsZero / TestBit
         // sets the flag only and the SetCheckBit stores nothing (EmitX64::check_bit_flag_only)
         {
-            const auto next = std::next(iter);
+            auto next = std::next(iter);
+            const bool before_pc = op == IR::Opcode::IsZero64 && next != block.end() && next->GetOpcode() == IR::Opcode::A64SetPC && OnlyBeforeCheckBit(ctx, &*next);
+            if (before_pc) {
+                ++next;
+            }
             if (op == IR::Opcode::IsZero32 || op == IR::Opcode::IsZero64 || op == IR::Opcode::TestBit) {
                 check_bit_flag_only = ends_in_check_bit && inst->UseCount() == 1 && next != block.end() && std::next(next) == block.end() &&
                                       next->GetOpcode() == IR::Opcode::A64SetCheckBit && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
+                guarded_link = before_pc && check_bit_flag_only;
             } else if (op == IR::Opcode::A64SetCheckBit) {
                 check_bit_flag_only = ends_in_check_bit && (zf_after || cf_after) && next == block.end();
             } else {
@@ -502,8 +508,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
         host_zf_is_check_bit = zf_after;
         host_cf_is_check_bit = cf_after;
-        prev_prev_inst = prev_inst;
-        prev_inst = inst;
+        if (!pc_in_reg || op != IR::Opcode::A64SetPC) {
+            prev_prev_inst = prev_inst;
+            prev_inst = inst;
+        }
 
         if (conf.very_verbose_debugging_output) {
             EmitVerboseDebuggingOutput(reg_alloc);
@@ -532,6 +540,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     }
     block_sets_fpcr = true;
+    pc_in_reg.reset();
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
     host_cf_is_check_bit = false;
@@ -649,6 +658,14 @@ static bool OnlyComputes(IR::Opcode op) {
     case IR::Opcode::SignExtendByteToLong:
     case IR::Opcode::SignExtendHalfToLong:
     case IR::Opcode::SignExtendWordToLong:
+    case IR::Opcode::LeastSignificantByte:
+    case IR::Opcode::LeastSignificantHalf:
+    case IR::Opcode::MostSignificantWord:
+    case IR::Opcode::ExtractRegister32:
+    case IR::Opcode::ExtractRegister64:
+    case IR::Opcode::ByteReverseWord:
+    case IR::Opcode::ByteReverseDual:
+    case IR::Opcode::VectorGetElement64:
         return true;
     default:
         return false;
@@ -673,15 +690,25 @@ std::optional<HostLoc> A64EmitX64::ResultHint(IR::Block& block, IR::Block::itera
         }
     }
     u32 used = 0;  // guest registers
+    std::array<const IR::Inst*, 3> same{&*it};  // the value, and those that take over its register
+    size_t n_same = 1;
+    const auto is_same = [&](const IR::Value& v) { return !v.IsImmediate() && std::find(same.begin(), same.begin() + n_same, v.GetInst()) != same.begin() + n_same; };
     auto next = std::next(it);
     for (int far = 0; far < 8 && next != block.end(); far++, ++next) {
         const IR::Opcode op = next->GetOpcode();
+        if ((op == IR::Opcode::ZeroExtendByteToWord || op == IR::Opcode::ZeroExtendHalfToWord || op == IR::Opcode::ZeroExtendByteToLong || op == IR::Opcode::ZeroExtendHalfToLong || op == IR::Opcode::ZeroExtendWordToLong ||
+             op == IR::Opcode::LeastSignificantWord || op == IR::Opcode::Identity) && is_same(next->GetArg(0))) {
+            if (n_same < same.size()) {
+                same[n_same++] = &*next;
+            }
+            continue;
+        }
         const bool set = op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetW || op == IR::Opcode::A64SetSP;
         const bool get = op == IR::Opcode::A64GetX || op == IR::Opcode::A64GetW || op == IR::Opcode::A64GetSP;
         if (set || get) {
             const bool sp = op == IR::Opcode::A64SetSP || op == IR::Opcode::A64GetSP;
             const int guest = sp ? 31 : static_cast<int>(next->GetArg(0).GetA64RegRef());
-            if (set && !next->GetArg(sp ? 0 : 1).IsImmediate() && next->GetArg(sp ? 0 : 1).GetInst() == &*it) {
+            if (set && is_same(next->GetArg(sp ? 0 : 1))) {
                 const auto p = PinnedHost(guest);
                 if (p && ((used >> guest) & 1) == 0) {
                     return static_cast<HostLoc>(p->getIdx());
@@ -779,29 +806,41 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
 
     // The hit path straight through and nothing else in it; x15 and x16 (the class) are only stored for the uncached path. rax, rbx,
     // rcx and rdx only: any other register may hold one of the guest's.
-    LoadGuestX(rdx, 0);
-    LoadGuestX(rcx, 1);
-    code.test(rdx, rdx);
+    const auto in_register = [this](int guest, const Xbyak::Reg64& otherwise) {
+        if (const auto p = PinnedHost(guest)) {
+            return *p;
+        }
+        LoadGuestX(otherwise, guest);
+        return otherwise;
+    };
+    const Xbyak::Reg64 self = in_register(0, rdx), sel = in_register(1, rcx);
+    code.test(self, self);
     code.jle(special_path, Near);  // nil, or MSB set: tagged
 
-    // rdx: cls = *obj & isa_mask (TBI on the object pointer)
-    code.shl(rdx, 8);
-    code.shr(rdx, 8);
-    code.mov(rdx, qword[rdx]);  // raw isa
-    code.mov(rbx, kIsaMask);
-    code.and_(rdx, rbx);
+    // rdx: cls = *obj & isa_mask. The top byte of the object's address does not count: with one the load faults, and the callback reads
+    const bool can_fault = FastmemUnchecked(conf) && exception_handler.SupportsFastmem();
+    if (can_fault) {
+        const u64 at = code.getCurr<u64>();
+        code.mov(rdx, qword[self]);  // raw isa
+        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, size_t{64}, self.getIdx(), rdx.getIdx())])});
+    } else {
+        code.mov(rdx, self);
+        code.shl(rdx, 8);
+        code.shr(rdx, 8);
+        code.mov(rdx, qword[rdx]);  // raw isa
+    }
+    code.and_(rdx, code.Const(qword, kIsaMask));
 
     // cache = *(class+0x10); rbx: cur = (cache & mask48) + (sel & (cache >> 48)) * 16
     code.mov(rbx, qword[rdx + kCacheOffset]);
-    code.mov(rax, rbx);
-    code.shr(rax, 48);
-    code.and_(eax, ecx);
+    code.movzx(eax, word[rdx + kCacheOffset + 6]);
+    code.and_(eax, sel.cvt32());
     code.shl(eax, 4);
     code.shl(rbx, 16);
     code.shr(rbx, 16);
     code.add(rbx, rax);
 
-    code.cmp(rcx, qword[rbx + 8]);  // the selector first: see the LDP note in load_store_register_pair.cpp
+    code.cmp(sel, qword[rbx + 8]);  // the selector first: see the LDP note in load_store_register_pair.cpp
     code.jne(probe, Near);
     code.L(found);
     code.mov(rax, qword[rbx]);  // stored_imp
@@ -835,7 +874,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         }
         code.L(loop);
         code.mov(rax, qword[rbx + 8]);
-        code.cmp(rax, rcx);
+        code.cmp(rax, sel);
         code.je(found, Near);
         code.test(rax, rax);
         code.jz(miss_path, Near);
@@ -2872,7 +2911,6 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64SetCheckBit(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (check_bit_flag_only) {  // x86Sim: the CheckBit terminal right after branches on the host flag
-        ctx.reg_alloc.UseGpr(args[0]);  // already in a register: nothing emitted
         return;
     }
     const Xbyak::Reg8 to_store = ctx.reg_alloc.UseGpr(args[0]).cvt8();
@@ -3135,6 +3173,9 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (const auto* pair = ctx.PairMoveOf(inst); pair && pair->done) {
+        return;
+    }
     if (inst->GetArg(0).GetA64RegRef() == A64::Reg::R30) {
         x30_stored = args[1].IsImmediate() ? std::optional{args[1].GetImmediateU64()} : std::nullopt;
     }
@@ -3256,8 +3297,21 @@ void A64EmitX64::EmitA64SetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
     code.ldmxcsr(code.dword[code.r15 + JSO(guest_MXCSR)]);
 }
 
+// set_pc is followed by the SetCheckBit of a CheckBit terminal alone, of which one side goes to a constant address and the other to this PC
+bool A64EmitX64::OnlyBeforeCheckBit(const A64EmitContext& ctx, const IR::Inst* set_pc) const {
+    const auto* t = boost::get<IR::Term::CheckBit>(&ctx.block.TerminalRef());
+    const auto last = std::prev(ctx.block.end());
+    return t && boost::get<IR::Term::LinkBlock>(&t->then_) && boost::get<IR::Term::FastDispatchHint>(&t->else_) && code.HostCallStack() && !ctx.IsSingleStep() &&
+           !conf.enable_cycle_counting && !conf.very_verbose_debugging_output && conf.HasOptimization(OptimizationFlag::BlockLinking) && last->GetOpcode() == IR::Opcode::A64SetCheckBit &&
+           last != ctx.block.begin() && &*std::prev(last) == set_pc && !set_pc->GetArg(0).IsImmediate();
+}
+
 void A64EmitX64::EmitA64SetPC(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (std::exchange(guarded_link, false)) {
+        pc_in_reg = ctx.reg_alloc.UseGpr(args[0]);  // nothing after it writes a register
+        return;
+    }
     if (code.HostCallStack() && !ctx.IsSingleStep() && !args[0].IsImmediate() && !args[0].IsInXmm() && inst == &ctx.block.back() &&
         ((!pending_call && conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && boost::get<IR::Term::PopRSBHint>(&ctx.block.TerminalRef())) ||
          boost::get<IR::Term::FastDispatchHint>(&ctx.block.TerminalRef()))) {
@@ -3281,14 +3335,22 @@ void A64EmitX64::EmitA64SetPC(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::LoadTerminalPC() {
-    if (!pc_in_rax) {
+    if (pc_in_reg) {
+        if (*pc_in_reg != rax) {
+            code.mov(rax, *pc_in_reg);
+        }
+        pc_in_reg.reset();
+    } else if (!pc_in_rax) {
         code.mov(rax, qword[r15 + JSO(pc)]);
     }
     pc_in_rax = false;
 }
 
 void A64EmitX64::StoreTerminalPC() {
-    if (pc_in_rax) {
+    if (pc_in_reg) {
+        code.mov(qword[r15 + JSO(pc)], *pc_in_reg);
+        pc_in_reg.reset();
+    } else if (pc_in_rax) {
         code.mov(qword[r15 + JSO(pc)], rax);
     }
     pc_in_rax = false;
@@ -3508,7 +3570,8 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
     }
 
     const auto* link = boost::get<IR::Term::LinkBlock>(&terminal);
-    if (!link || !IsForward(*link, initial_location)) {
+    // (the two sides of a CheckBit, which needs the flags of its compare here, check by themselves)
+    if (!boost::get<IR::Term::CheckBit>(&terminal) && (!link || !IsForward(*link, initial_location))) {
         const auto full = std::make_shared<Xbyak::Label>(), go_on = std::make_shared<Xbyak::Label>();
         code.cmp(rsp, qword[r15 + JSO(call_stack_limit)]);
         code.jb(*full, code.T_NEAR);
@@ -3517,8 +3580,9 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
     }
     const auto push_return = [&] {
         if (x30_stored != next_pc) {
-            code.mov(rcx, next_pc);  // (pc_in_rax)
-            code.push(rcx);
+            const Xbyak::Reg64 tmp = pc_in_reg == rcx ? rax : rcx;  // (pc_in_rax)
+            code.mov(tmp, next_pc);
+            code.push(tmp);
         } else if (const auto p = PinnedHost(30)) {
             code.push(*p);
         } else {

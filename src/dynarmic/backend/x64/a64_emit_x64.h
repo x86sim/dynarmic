@@ -60,6 +60,25 @@ struct A64EmitContext final : public EmitContext {
     bool has_host_call = false;
     /// x86Sim RAM 3: unchecked fastmem, but this block's accesses faulted often: emit the inline check here.
     bool checked_memory = false;
+    /// Two loads or stores of registers side by side in the JitState, done as one move of 16 bytes at the first of them
+    /// (A64EmitX64::FindPairMoves). low: the guest register of the lower number, swapped: it is at the higher address
+    struct PairMove {
+        const IR::Inst *first, *second;
+        const IR::Inst* set[2];
+        size_t low, first_reg;
+        bool swapped;
+        s32 disp;
+        bool done = false;
+    };
+    std::vector<PairMove> pair_moves;
+    PairMove* PairMoveOf(const IR::Inst* i) {
+        for (auto& p : pair_moves) {
+            if (p.first == i || p.second == i || p.set[0] == i || p.set[1] == i) {
+                return &p;
+            }
+        }
+        return nullptr;
+    }
 };
 
 class A64EmitX64 final : public EmitX64 {
@@ -278,6 +297,10 @@ protected:
     void EmitBranch(int cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step);
     // the guest PC the terminal goes to is in rax and not stored: the block's last instruction was its SetPC
     bool pc_in_rax = false;
+    // ... or it is in this register, for the side of a CheckBit that needs it
+    std::optional<Xbyak::Reg64> pc_in_reg;
+    bool guarded_link = false;  // the compare before that SetPC only set the flag
+    bool OnlyBeforeCheckBit(const A64EmitContext& ctx, const IR::Inst* set_pc) const;
     void LoadTerminalPC();
     void StoreTerminalPC();
 
@@ -352,6 +375,8 @@ protected:
     // x86Sim: folded [base + disp] accesses (EmitContext::folded_adds)
     void FindComputedAtUse(A64EmitContext& ctx);
     void FoldAddresses(A64EmitContext& ctx);
+    void FindPairMoves(A64EmitContext& ctx);
+    bool EmitPairMove(A64EmitContext& ctx, IR::Inst* inst, bool read);
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();
     std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;

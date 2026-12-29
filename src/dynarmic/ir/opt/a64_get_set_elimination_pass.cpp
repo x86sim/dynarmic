@@ -34,6 +34,9 @@ void A64GetSetElimination(IR::Block& block) {
         TrackingType tracking_type;
         bool set_instruction_present = false;
         Iterator last_set_instruction;
+        // A write of a constant that is still pending but for the load `before`: a fault of that one is all that could show it
+        Iterator constant_set{};
+        const IR::Inst* before = nullptr;
     };
     std::array<RegisterInfo, 31> reg_info;
     std::array<RegisterInfo, 32> vec_info;
@@ -44,7 +47,11 @@ void A64GetSetElimination(IR::Block& block) {
         if (info.set_instruction_present) {
             info.last_set_instruction->Invalidate();
             block.Instructions().erase(info.last_set_instruction);
+        } else if (info.before && !value.IsImmediate() && value.GetInst() == info.before) {
+            info.constant_set->Invalidate();
+            block.Instructions().erase(info.constant_set);
         }
+        info.before = nullptr;
 
         info.register_value = value;
         info.tracking_type = tracking_type;
@@ -95,7 +102,14 @@ void A64GetSetElimination(IR::Block& block) {
         // write before the access stays, as before a side exit. A dropped one left e.g. sp of the caller with fp of the
         // new frame (a prologue's sub sp, later replaced by the epilogue's add), and the managed unwinder lost the frame.
         if (inst->IsMemoryReadOrWrite()) {
-            for (auto& r : reg_info) r.set_instruction_present = false;
+            for (auto& r : reg_info) {
+                r.before = nullptr;
+                if (r.set_instruction_present && (inst->GetOpcode() == IR::Opcode::A64ReadMemory64 || inst->GetOpcode() == IR::Opcode::A64ReadMemory32) && r.last_set_instruction->GetArg(1).IsImmediate()) {
+                    r.constant_set = r.last_set_instruction;
+                    r.before = &*inst;
+                }
+                r.set_instruction_present = false;
+            }
             for (auto& r : vec_info) r.set_instruction_present = false;
             sp_info.set_instruction_present = false;
             nzcv_info.set_instruction_present = false;
@@ -176,7 +190,10 @@ void A64GetSetElimination(IR::Block& block) {
             // x86Sim: a side exit leaves for another block, which reads the guest state from the JIT state: every
             // write before it stays (a later write to the same register no longer replaces it). The values are still
             // known to the instructions after it (the exit not taken).
-            for (auto& r : reg_info) r.set_instruction_present = false;
+            for (auto& r : reg_info) {
+                r.set_instruction_present = false;
+                r.before = nullptr;
+            }
             for (auto& r : vec_info) r.set_instruction_present = false;
             sp_info.set_instruction_present = false;
             nzcv_info.set_instruction_present = false;

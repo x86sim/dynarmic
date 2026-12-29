@@ -254,6 +254,14 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     const auto near = !ordered && ctx.folds_addresses && args[1].IsImmediate() ? ctx.reg_alloc.UseNearConstant(args[1].GetImmediateU64()) : std::nullopt;
     s32 disp = near ? near->second : ctx.FoldedDisp(inst->GetArg(1));
     Xbyak::Reg64 vaddr = sum ? sum->base : near ? near->first : ctx.reg_alloc.UseGpr(args[1]);
+    if constexpr (bitsize != 128) {
+        if (!ordered && ctx.folds_addresses && args[2].IsImmediate() && args[2].GetImmediateU64() == 0) {  // STR XZR
+            const u64 at = code.getCurr<u64>();
+            code.mov(Xbyak::AddressFrame{bitsize}[sum ? sum->address : vaddr + disp], 0);
+            fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(write_fallbacks[std::make_tuple(false, bitsize, vaddr.getIdx(), int{kZeroValue})])});
+            return;
+        }
+    }
     const int value_idx = bitsize == 128
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
