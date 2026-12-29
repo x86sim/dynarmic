@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <optional>
@@ -245,6 +246,15 @@ private:
     void SpillRegister(HostLoc loc);
     HostLoc FindFreeSpill() const;
     bool GoHome(HostLoc loc);
+    // x86Sim: an instruction that needs more registers than are left borrows one of a guest register, whose value waits in a spill slot
+    // until the end of the instruction
+    struct Borrowed {
+        HostLoc loc, slot;
+        HostLocInfo info;
+    };
+    std::vector<Borrowed> borrowed;
+    std::optional<HostLoc> Borrow();
+    bool AllLocked() const { return std::all_of(gpr_order.begin(), gpr_order.end(), [this](HostLoc loc) { return LocInfo(loc).IsLocked(); }); }
 
     std::vector<HostLocInfo> hostloc_info;
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only

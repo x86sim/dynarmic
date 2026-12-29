@@ -175,7 +175,7 @@ struct PAuthAddressLayout {
 class PinnedRegisters {
 public:
     /// x86-64 register numbers. C++ keeps the first kCalleeSaved; translated code saves the others around its calls into C++.
-    static constexpr std::array<std::uint8_t, 9> hosts{12, 13, 14, 5, 8, 9, 10, 11, 7};
+    static constexpr std::array<std::uint8_t, 10> hosts{12, 13, 14, 5, 8, 9, 10, 11, 7, 6};
     static constexpr std::size_t kCalleeSaved = 4;
 
     constexpr PinnedRegisters(std::initializer_list<int> list = {}) {
