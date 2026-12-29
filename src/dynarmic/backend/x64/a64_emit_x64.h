@@ -407,7 +407,14 @@ protected:
     // x86Sim: the return location of the call the block being emitted ends in (its PushRSB)
     std::optional<IR::LocationDescriptor> pending_call;
     // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
-    std::vector<std::function<void()>> terminal_links, terminal_cold;
+    struct LinkStub {
+        CodePtr site;
+        IR::LocationDescriptor target;
+        bool within;  // it goes to a block of the same loop (LoopMap)
+    };
+    void EmitLinkStub(const LinkStub& link);
+    std::vector<LinkStub> terminal_links;
+    std::vector<std::function<void()>> terminal_cold;
     static std::pair<const u8*, const u8*> ColdCode(const u8* link_stub);
     void EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDescriptor initial_location, bool is_single_step);
     void EmitCallReturnSite(IR::LocationDescriptor next);
@@ -545,6 +552,7 @@ protected:
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();
     std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;
+    std::vector<IR::Inst*> insts_scratch;
     std::array<u64, 16> folded_fixups{};
 
     // Memory access helpers

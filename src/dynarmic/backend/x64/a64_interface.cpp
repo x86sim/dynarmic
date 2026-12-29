@@ -1140,8 +1140,11 @@ private:
     }
 
     void Optimize(IR::Block& ir_block) {
-        Optimization::PolyfillPass(ir_block, polyfill_options);
-        Optimization::A64CallbackConfigPass(ir_block, conf);
+        // SHA, vector and data cache operations are all that the first two may change, and most blocks have neither
+        if (std::any_of(ir_block.begin(), ir_block.end(), [](const IR::Inst& i) { return (i.GetOpcode() >= IR::Opcode::SHA1Hash && i.GetOpcode() < IR::Opcode::FPAbs16) || i.GetOpcode() == IR::Opcode::A64DataCacheOperationRaised; })) {
+            Optimization::PolyfillPass(ir_block, polyfill_options);
+            Optimization::A64CallbackConfigPass(ir_block, conf);
+        }
         Optimization::NamingPass(ir_block);
         if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
             Optimization::A64GetSetElimination(ir_block);

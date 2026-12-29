@@ -676,6 +676,22 @@ bool Inst::IsImmediateIdentity() const {
     return args[0].IsImmediate();
 }
 
+Inst::Inst(Opcode op, std::initializer_list<Value> args_)
+        : op(op) {
+    ASSERT(args_.size() == NumArgs());
+    size_t i = 0;
+    for (const Value& value : args_) {
+#ifndef NDEBUG
+        SetArg(i++, value);
+#else
+        if (!value.IsImmediate()) {
+            Use(value.GetInst());
+        }
+        args[i++] = value;
+#endif
+    }
+}
+
 void Inst::SetArg(size_t index, Value value) {
 #ifndef NDEBUG
     ASSERT_MSG(index < GetNumArgsOf(op), "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
