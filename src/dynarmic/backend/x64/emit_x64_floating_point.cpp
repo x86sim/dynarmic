@@ -2072,12 +2072,19 @@ void EmitX64::EmitFPSingleToFixedU64(EmitContext& ctx, IR::Inst* inst) {
     EmitFPToFixed<32, true, 64>(code, ctx, inst);
 }
 
+// cvtsi2sd and its like leave what is above the number, so they wait for what the register had before
+static void ClearForInteger(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, const Xbyak::Xmm& result, size_t bits) {
+    code.xorps(result, result);
+    ctx.upper_zero.emplace_back(inst, bits);
+}
+
 void EmitX64::EmitFPFixedS16ToSingle(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     const Xbyak::Reg16 from = ctx.reg_alloc.UseGpr(args[0]).cvt16();
     const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 32);
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
@@ -2098,6 +2105,7 @@ void EmitX64::EmitFPFixedU16ToSingle(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg16 from = ctx.reg_alloc.UseGpr(args[0]).cvt16();
     const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 32);
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
@@ -2117,6 +2125,7 @@ void EmitX64::EmitFPFixedS32ToSingle(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg32 from = ctx.reg_alloc.UseGpr(args[0]).cvt32();
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 32);
     const size_t fbits = args[1].GetImmediateU8();
     const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
 
@@ -2141,6 +2150,7 @@ void EmitX64::EmitFPFixedU32ToSingle(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 32);
     const size_t fbits = args[1].GetImmediateU8();
     const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
 
@@ -2179,6 +2189,7 @@ void EmitX64::EmitFPFixedS16ToDouble(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg16 from = ctx.reg_alloc.UseGpr(args[0]).cvt16();
     const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 64);
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
@@ -2199,6 +2210,7 @@ void EmitX64::EmitFPFixedU16ToDouble(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg16 from = ctx.reg_alloc.UseGpr(args[0]).cvt16();
     const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 64);
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
@@ -2218,6 +2230,7 @@ void EmitX64::EmitFPFixedS32ToDouble(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg32 from = ctx.reg_alloc.UseGpr(args[0]).cvt32();
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 64);
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
@@ -2238,7 +2251,7 @@ void EmitX64::EmitFPFixedU32ToDouble(EmitContext& ctx, IR::Inst* inst) {
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
-    code.xorps(to, to);
+    ClearForInteger(code, ctx, inst, to, 64);
 
     if (code.HasHostFeature(HostFeature::AVX512F)) {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(args[0]);
@@ -2263,6 +2276,7 @@ void EmitX64::EmitFPFixedS64ToDouble(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(args[0]);
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 64);
     const size_t fbits = args[1].GetImmediateU8();
     const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
     ASSERT(rounding_mode == ctx.FPCR().RMode());
@@ -2282,6 +2296,7 @@ void EmitX64::EmitFPFixedS64ToSingle(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(args[0]);
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    ClearForInteger(code, ctx, inst, result, 32);
     const size_t fbits = args[1].GetImmediateU8();
     const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
     ASSERT(rounding_mode == ctx.FPCR().RMode());
@@ -2306,6 +2321,7 @@ void EmitX64::EmitFPFixedU64ToDouble(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(rounding_mode == ctx.FPCR().RMode());
 
     if (code.HasHostFeature(HostFeature::AVX512F)) {
+        ClearForInteger(code, ctx, inst, result, 64);
         code.vcvtusi2sd(result, result, from);
     } else {
         const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
@@ -2338,6 +2354,7 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
 
     if (code.HasHostFeature(HostFeature::AVX512F)) {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(args[0]);
+        ClearForInteger(code, ctx, inst, result, 32);
         code.vcvtusi2ss(result, result, from);
     } else {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(args[0]);

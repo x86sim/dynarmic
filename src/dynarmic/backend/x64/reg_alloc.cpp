@@ -1058,6 +1058,14 @@ void RegAlloc::SpillRegister(HostLoc loc) {
         }
     }
 
+    if (HostLocIsXMM(loc) && !in_host_call) {
+        const auto free = std::find_if(xmm_order.begin(), xmm_order.end(), [&](HostLoc r) { return r != loc && LocInfo(r).IsEmpty(); });
+        if (free != xmm_order.end()) {
+            Move(*free, loc);
+            return;
+        }
+    }
+
     const HostLoc new_loc = FindFreeSpill();
     Move(new_loc, loc);
 }
