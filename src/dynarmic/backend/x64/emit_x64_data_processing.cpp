@@ -235,10 +235,10 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
         code.cmovnz(else_, then_);
         break;
     case IR::Cond::CS:
-        code.cmovc(else_, then_);
+        code.CMOVCC(code.GetJitStateInfo().nzcv_has_borrow ? 3 : 2, else_, then_);
         break;
     case IR::Cond::CC:
-        code.cmovnc(else_, then_);
+        code.CMOVCC(code.GetJitStateInfo().nzcv_has_borrow ? 2 : 3, else_, then_);
         break;
     case IR::Cond::MI:
         code.cmovs(else_, then_);
@@ -1001,7 +1001,9 @@ static Xbyak::Reg64 DoNZCV(BlockOfCode& code, RegAlloc& reg_alloc, IR::Inst* nzc
     }
 
     const Xbyak::Reg64 nzcv = reg_alloc.ScratchGpr(HostLoc::RAX);
-    code.xor_(nzcv.cvt32(), nzcv.cvt32());
+    if (!code.GetJitStateInfo().nzcv_has_borrow) {  // (what nobody reads there needs no clearing: A64JitState::cpsr_nzcv)
+        code.xor_(nzcv.cvt32(), nzcv.cvt32());
+    }
     return nzcv;
 }
 
@@ -1048,7 +1050,7 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
             const Xbyak::Reg result = ctx.reg_alloc.ResultGpr().changeBit(bitsize);
 
-            code.lea(result, code.ptr[op1 + args[1].GetImmediateS32()]);
+            code.lea(result, code.ptr[op1.cvt64() + args[1].GetImmediateS32()]);
 
             ctx.reg_alloc.DefineValue(inst, result);
         } else {
@@ -1056,7 +1058,7 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             const Xbyak::Reg op2 = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
             const Xbyak::Reg result = ctx.reg_alloc.ResultGpr().changeBit(bitsize);
 
-            code.lea(result, code.ptr[op1 + op2]);
+            code.lea(result, code.ptr[op1.cvt64() + op2.cvt64()]);
 
             ctx.reg_alloc.DefineValue(inst, result);
         }
@@ -1101,6 +1103,9 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     if (flags_only) {
         ctx.reg_alloc.DefineValue(nzcv_inst, result);  // read by nobody
     } else if (nzcv_inst) {
+        if (code.GetJitStateInfo().nzcv_has_borrow) {
+            code.cmc();
+        }
         code.lahf();
         code.seto(code.al);
         ctx.reg_alloc.DefineValue(nzcv_inst, nzcv);
@@ -1161,7 +1166,7 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
         const Xbyak::Reg result = ctx.reg_alloc.ResultGpr().changeBit(bitsize);
 
-        code.lea(result, code.ptr[op1 - args[1].GetImmediateS32()]);
+        code.lea(result, code.ptr[op1.cvt64() - args[1].GetImmediateS32()]);
 
         ctx.reg_alloc.DefineValue(inst, result);
         return;
@@ -1240,7 +1245,7 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     if (flags_only) {
         ctx.reg_alloc.DefineValue(nzcv_inst, result);  // read by nobody
     } else if (nzcv_inst) {
-        if (invert_output_carry) {
+        if (invert_output_carry != code.GetJitStateInfo().nzcv_has_borrow) {
             code.cmc();
         }
         code.lahf();

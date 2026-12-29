@@ -70,6 +70,13 @@ struct A64EmitContext final : public EmitContext {
         s32 disp;
         bool done = false;
     };
+    /// A64EmitX64::EmitSplitRead: the read, its halves, and the guest registers they go to
+    struct SplitRead {
+        const IR::Inst* read;
+        std::array<IR::Inst*, 2> half;
+        std::array<std::optional<int>, 2> guest;
+    };
+    std::vector<SplitRead> split_reads;
     std::vector<PairMove> pair_moves;
     PairMove* PairMoveOf(const IR::Inst* i) {
         for (auto& p : pair_moves) {
@@ -313,8 +320,17 @@ protected:
     // FlagsUnreadAt). Called: set before the call of the function; its ret says so (flags_returned), as the code after the call
     // decides then
     enum class FlagsPath { Straight, Branched, Called };
-    bool FlagsUnreadAt(u64 pc, FlagsPath path, int budget = 64, int depth = 6);
-    bool FlagsUnreadInCall(u64 pc, bool& returned, int budget = 64, int depth = 6);
+    static constexpr int kFlagsBudget = 160;  // guest instructions that one look ahead reads
+    bool FlagsUnreadAt(u64 pc, FlagsPath path) {
+        int budget = kFlagsBudget;
+        return FlagsUnreadAt(pc, path, budget, 4);
+    }
+    bool FlagsUnreadAt(u64 pc, FlagsPath path, int& budget, int calls);
+    bool FlagsUnreadInCall(u64 pc, bool& returned) {
+        int budget = kFlagsBudget;
+        return FlagsUnreadInCall(pc, returned, budget, 4);
+    }
+    bool FlagsUnreadInCall(u64 pc, bool& returned, int& budget, int calls);
     bool flags_returned = false;
     std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
     // x86Sim (#913): of the blocks that may be saved, the guest pages outside their first kCachedBlockReach bytes that their look-ahead
@@ -377,6 +393,8 @@ protected:
     void FoldAddresses(A64EmitContext& ctx);
     void FindPairMoves(A64EmitContext& ctx);
     bool EmitPairMove(A64EmitContext& ctx, IR::Inst* inst, bool read);
+    bool EmitSplitRead(A64EmitContext& ctx, IR::Inst* inst);
+    void EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst);
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();
     std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;

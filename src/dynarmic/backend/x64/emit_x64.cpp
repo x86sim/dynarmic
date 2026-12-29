@@ -533,6 +533,9 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(inst, value);  // read by nobody
         return;
     }
+    if (code.GetJitStateInfo().nzcv_has_borrow) {
+        code.stc();  // C is 0
+    }
     code.lahf();
     code.mov(al, 0);
     ctx.reg_alloc.DefineValue(inst, nzcv);
@@ -543,18 +546,22 @@ void EmitX64::EmitGetCFlagFromNZCV(EmitContext& ctx, IR::Inst* inst) {
 
     if (args[0].IsImmediate()) {
         const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr().cvt32();
-        const u32 value = (args[0].GetImmediateU32() >> 8) & 1;
+        const u32 value = ((args[0].GetImmediateU32() >> 8) & 1) ^ u32(code.GetJitStateInfo().nzcv_has_borrow);
         code.mov(result, value);
         ctx.reg_alloc.DefineValue(inst, result);
     } else {
         const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
         code.shr(result, 8);
+        if (code.GetJitStateInfo().nzcv_has_borrow) {
+            code.not_(result);
+        }
         code.and_(result, 1);
         ctx.reg_alloc.DefineValue(inst, result);
     }
 }
 
 void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
+    const u32 borrow = code.GetJitStateInfo().nzcv_has_borrow ? NZCV::x64_borrow : 0;
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     if (args[0].IsImmediate()) {
@@ -564,6 +571,7 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
         value |= mcl::bit::get_bit<30>(args[0].GetImmediateU32()) ? (1 << 14) : 0;
         value |= mcl::bit::get_bit<29>(args[0].GetImmediateU32()) ? (1 << 8) : 0;
         value |= mcl::bit::get_bit<28>(args[0].GetImmediateU32()) ? (1 << 0) : 0;
+        value ^= borrow;
         code.mov(nzcv, value);
         ctx.reg_alloc.DefineValue(inst, nzcv);
     } else if (code.HasHostFeature(HostFeature::FastBMI2)) {
@@ -573,6 +581,9 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
         code.shr(nzcv, 28);
         code.mov(tmp, NZCV::x64_mask);
         code.pdep(nzcv, nzcv, tmp);
+        if (borrow) {
+            code.xor_(nzcv, borrow);
+        }
 
         ctx.reg_alloc.DefineValue(inst, nzcv);
     } else {
@@ -581,6 +592,9 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
         code.shr(nzcv, 28);
         code.imul(nzcv, nzcv, NZCV::to_x64_multiplier);
         code.and_(nzcv, NZCV::x64_mask);
+        if (borrow) {
+            code.xor_(nzcv, borrow);
+        }
 
         ctx.reg_alloc.DefineValue(inst, nzcv);
     }
@@ -652,6 +666,9 @@ int EmitX64::EmitHostCond(IR::Cond cond) {
         code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
     }
     code.LoadRequiredFlagsForCondFromRax(cond);  // HI / LS: C inverted, as after a sub
+    if (code.GetJitStateInfo().nzcv_has_borrow) {
+        return HostCC(cond, HostFlags::Sub);
+    }
     return HostCC(cond, cond == IR::Cond::HI || cond == IR::Cond::LS ? HostFlags::Sub : HostFlags::Arm);
 }
 

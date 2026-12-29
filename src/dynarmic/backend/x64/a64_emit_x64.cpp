@@ -504,7 +504,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         check_bit_flag_only = false;
         host_flags_hold_nzcv = flags_after || (flags_before && keeps_flags);
         if (flags_after) {
-            host_flags_kind = flags_only.value_or(HostFlags::Arm);
+            host_flags_kind = flags_only.value_or(HostFlags::Sub);
         }
         host_zf_is_check_bit = zf_after;
         host_cf_is_check_bit = cf_after;
@@ -2992,6 +2992,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
         code.mov(result, dword[r15 + JSO(cpsr_nzcv)]);
     }
     code.shr(result, NZCV::x64_c_flag_bit);
+    code.not_(result);
     code.and_(result, 1);
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -3004,6 +3005,7 @@ void A64EmitX64::EmitA64GetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
     } else {
         code.mov(nzcv_raw, dword[r15 + JSO(cpsr_nzcv)]);
     }
+    code.xor_(nzcv_raw, NZCV::x64_borrow);
 
     if (code.HasHostFeature(HostFeature::FastBMI2)) {
         const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
@@ -3032,6 +3034,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
         code.imul(nzcv_raw, nzcv_raw, NZCV::to_x64_multiplier);
         code.and_(nzcv_raw, NZCV::x64_mask);
     }
+    code.xor_(nzcv_raw, NZCV::x64_borrow);
     if (nzcv_pinned) {
         code.mov(*nzcv_pinned, nzcv_raw);
     } else {
@@ -3162,7 +3165,9 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
     } else if (ctx.IsZeroExtended32(inst->GetArg(1)) && !args[1].IsInXmm()) {
-        code.mov(addr, ctx.reg_alloc.UseGpr(args[1]));  // x86Sim: zero-extended already
+        const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[1]);
+        code.mov(addr, to_store);  // x86Sim: zero-extended already
+        ctx.reg_alloc.SetHome(to_store, static_cast<size_t>(reg));
     } else {
         // TODO: zext tracking, xmm variant
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(args[1]);
@@ -3208,6 +3213,9 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
     } else {
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[1]);
         code.mov(addr, to_store);
+        if (!args[1].IsImmediate()) {
+            ctx.reg_alloc.SetHome(to_store, static_cast<size_t>(reg));
+        }
     }
 }
 
@@ -3737,95 +3745,128 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
 // x86Sim: guest flags. A compare is nearly always read by the branch or select right after it and then overwritten, but the
 // block that ends in the branch can't see that: it stored NZCV (cmc, lahf, seto, mov) for its successors. This looks ahead in
 // the guest code: where no path reads NZCV before it writes it, the compare leaves the host flags only.
-bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
-    const u64 start = pc;
-    bool frame_restored = false;
-    const auto done = [&](bool unread) {
-        if (unread) {
-            flag_lookahead.emplace_back(start, pc + 4);
-        }
-        return unread;
+// Every way on is followed once: one that comes back to where it was, a loop, has read nothing.
+bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int& budget, int calls) {
+    struct Way {
+        u64 pc;
+        FlagsPath path;
+        bool frame_restored;
+        bool operator==(const Way&) const = default;
     };
-    for (; budget > 0; budget--, pc += 4) {
-        const auto word = conf.callbacks->MemoryReadCode(pc);
-        if (!word) {
+    std::array<Way, 24> ways;
+    size_t n = 0;
+    const auto follow = [&](const Way& w) {
+        if (std::find(ways.begin(), ways.begin() + n, w) != ways.begin() + n) {
+            return true;
+        }
+        if (n == ways.size()) {
             return false;
         }
-        const u32 i = *word;
-        // writes all four: adds/subs (immediate, shifted, extended), ands/bics (immediate, shifted), fcmp
-        if ((i & 0x3F80'0000) == 0x3100'0000 || (i & 0x3F20'0000) == 0x2B00'0000 || (i & 0x3FE0'0000) == 0x2B20'0000 ||
-            (i & 0x7F80'0000) == 0x7200'0000 || (i & 0x7F00'0000) == 0x6A00'0000 || (i & 0xFF20'FC07) == 0x1E20'2000) {
-            return done(true);
-        }
-        // Calls and returns. The procedure call standard leaves the flags undefined across them, but not every bl calls a
-        // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel, and Dart's
-        // identity stub returns the flags of a compare that it branched on itself. They are called directly and restore no
-        // frame, unless the piece makes a call itself: then it ends in "cmp; ldp x29, x30, [sp], #16; ret". The outlined
-        // pieces are one straight line: no compiler leaves a compare there that nothing reads, so one that reaches the ret
-        // without a branch is for the caller. In code that was checked for it (no_flags_returned) nothing else returns flags.
-        if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
-            if (path == FlagsPath::Called && !(frame_restored && conf.flags_undefined_across_calls)) {
-                flags_returned = true;
-                return done(true);
+        ways[n++] = w;
+        return true;
+    };
+    const size_t known = flag_lookahead.size();
+    const auto read = [&] {
+        flag_lookahead.resize(known);
+        return false;
+    };
+    follow({pc, path, false});
+    for (size_t w = 0; w < n; w++) {
+        auto [at, way, frame_restored] = ways[w];
+        const u64 start = at;
+        for (bool goes_on = true; goes_on; at += 4) {
+            const auto word = budget-- > 0 ? conf.callbacks->MemoryReadCode(at) : std::nullopt;
+            if (!word) {
+                return read();
             }
-            if (path == FlagsPath::Straight) {
-                return false;
+            const u32 i = *word;
+            // writes all four: adds/subs (immediate, shifted, extended), ands/bics (immediate, shifted), fcmp
+            if ((i & 0x3F80'0000) == 0x3100'0000 || (i & 0x3F20'0000) == 0x2B00'0000 || (i & 0x3FE0'0000) == 0x2B20'0000 ||
+                (i & 0x7F80'0000) == 0x7200'0000 || (i & 0x7F00'0000) == 0x6A00'0000 || (i & 0xFF20'FC07) == 0x1E20'2000) {
+                goes_on = false;
+                continue;
             }
-            const bool checked = path == FlagsPath::Branched && std::any_of(conf.no_flags_returned.begin(), conf.no_flags_returned.end(), [&](const auto& r) { return pc >= r.first && pc < r.second; });
-            return (frame_restored || checked) && conf.flags_undefined_across_calls && done(true);
-        }
-        if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
-            const bool call = (i & 0xFFFF'FC1F) == 0xD63F'0000;
-            return conf.flags_undefined_across_calls && !(call && FlagsReadAt(pc + 4)) && done(true);
-        }
-        if ((i & 0xFC00'0000) == 0x9400'0000) {  // bl
-            const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            bool returned;
-            if (depth <= 0 || FlagsReadAt(pc + 4) || !FlagsUnreadInCall(to, returned, budget - 1, depth - 1)) {
-                return false;
+            // Calls and returns. The procedure call standard leaves the flags undefined across them, but not every bl calls a
+            // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel, and Dart's
+            // identity stub returns the flags of a compare that it branched on itself. They are called directly and restore no
+            // frame, unless the piece makes a call itself: then it ends in "cmp; ldp x29, x30, [sp], #16; ret". The outlined
+            // pieces are one straight line: no compiler leaves a compare there that nothing reads, so one that reaches the ret
+            // without a branch is for the caller. In code that was checked for it (no_flags_returned) nothing else returns flags.
+            if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
+                goes_on = false;
+                if (way == FlagsPath::Called && !(frame_restored && conf.flags_undefined_across_calls)) {
+                    flags_returned = true;
+                    continue;
+                }
+                if (way == FlagsPath::Straight || !conf.flags_undefined_across_calls) {
+                    return read();
+                }
+                const bool checked = way == FlagsPath::Branched && std::any_of(conf.no_flags_returned.begin(), conf.no_flags_returned.end(), [&](const auto& r) { return at >= r.first && at < r.second; });
+                if (!frame_restored && !checked) {
+                    return read();
+                }
+                continue;
             }
-            if (!returned) {
-                return done(true);
+            if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
+                const bool call = (i & 0xFFFF'FC1F) == 0xD63F'0000;
+                if (!conf.flags_undefined_across_calls || (call && FlagsReadAt(at + 4))) {
+                    return read();
+                }
+                goes_on = false;
+                continue;
             }
-            continue;
-        }
-        if ((i & 0x7E40'7FFF) == 0x2840'7BFD) {  // ldp x29, x30, [sp...]
-            frame_restored = true;
-        }
-        if ((i & 0xFC00'0000) == 0x1400'0000) {  // b
-            const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            return depth > 0 && FlagsUnreadAt(to, path, budget - 1, depth - 1) && done(true);
-        }
-        if ((i & 0x7E00'0000) == 0x3400'0000 || (i & 0x7E00'0000) == 0x3600'0000) {  // cbz/cbnz, tbz/tbnz
-            const bool bit = (i & 0x0200'0000) != 0;
-            const s64 off = bit ? static_cast<s64>(static_cast<s32>(i << 13) >> 18) * 4 : static_cast<s64>(static_cast<s32>(i << 8) >> 13) * 4;
-            if (path == FlagsPath::Straight) {
-                path = FlagsPath::Branched;
+            if ((i & 0xFC00'0000) == 0x9400'0000) {  // bl
+                const u64 to = at + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
+                bool returned;
+                if (calls <= 0 || FlagsReadAt(at + 4) || !FlagsUnreadInCall(to, returned, budget, calls - 1)) {
+                    return read();
+                }
+                goes_on = returned;
+                continue;
             }
-            if (depth <= 0 || !FlagsUnreadAt(pc + off, path, budget - 1, depth - 1)) {
-                return false;
+            if ((i & 0x7E40'7FFF) == 0x2840'7BFD) {  // ldp x29, x30, [sp...]
+                frame_restored = true;
             }
-            continue;
+            if ((i & 0xFC00'0000) == 0x1400'0000) {  // b
+                if (!follow({at + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4), way, frame_restored})) {
+                    return read();
+                }
+                goes_on = false;
+                continue;
+            }
+            if ((i & 0x7E00'0000) == 0x3400'0000 || (i & 0x7E00'0000) == 0x3600'0000) {  // cbz/cbnz, tbz/tbnz
+                const bool bit = (i & 0x0200'0000) != 0;
+                const s64 off = bit ? static_cast<s64>(static_cast<s32>(i << 13) >> 18) * 4 : static_cast<s64>(static_cast<s32>(i << 8) >> 13) * 4;
+                if (way == FlagsPath::Straight) {
+                    way = FlagsPath::Branched;
+                }
+                if (!follow({at + off, way, frame_restored})) {
+                    return read();
+                }
+                continue;
+            }
+            if (i == 0xD420'0020) {  // brk #1, the compiler's trap: the program ends here. It goes on after others (a debug trap)
+                goes_on = false;
+                continue;
+            }
+            const bool neutral_hint = (i & 0xFFFF'F01F) == 0xD503'201F || (i & 0xFFFF'F01F) == 0xD503'301F;  // nop, bti, pac*; barriers
+            if ((i & 0x1C00'0000) == 0x1400'0000 && !neutral_hint) {  // other branches (b.cond, br), exceptions, system
+                return read();
+            }
+            if ((i & 0x1E00'0000) == 0 || (i & 0x1FE0'0000) == 0x1A00'0000 || (i & 0x1FE0'0000) == 0x1A40'0000 || (i & 0x1FE0'0000) == 0x1A80'0000 ||
+                (i & 0xFF20'0C00) == 0x1E20'0C00 || (i & 0xFF20'0C00) == 0x1E20'0400 || (i & 0x3B20'0C00) == 0x1900'0400) {
+                return read();  // reserved / SVE / SME, adc/sbc/rmif/setf, ccmp, csel, fcsel, fccmp, cpy/set
+            }
         }
-        if (i == 0xD420'0020) {  // brk #1, the compiler's trap: the program ends here. It goes on after others (a debug trap)
-            return done(true);
-        }
-        const bool neutral_hint = (i & 0xFFFF'F01F) == 0xD503'201F || (i & 0xFFFF'F01F) == 0xD503'301F;  // nop, bti, pac*; barriers
-        if ((i & 0x1C00'0000) == 0x1400'0000 && !neutral_hint) {  // other branches (b.cond, br), exceptions, system
-            return false;
-        }
-        if ((i & 0x1E00'0000) == 0 || (i & 0x1FE0'0000) == 0x1A00'0000 || (i & 0x1FE0'0000) == 0x1A40'0000 || (i & 0x1FE0'0000) == 0x1A80'0000 ||
-            (i & 0xFF20'0C00) == 0x1E20'0C00 || (i & 0xFF20'0C00) == 0x1E20'0400 || (i & 0x3B20'0C00) == 0x1900'0400) {
-            return false;  // reserved / SVE / SME, adc/sbc/rmif/setf, ccmp, csel, fcsel, fccmp, cpy/set
-        }
+        flag_lookahead.emplace_back(start, at);
     }
-    return false;
+    return true;
 }
 
 // returned: whether the function may come back with the flags it was called with.
-bool A64EmitX64::FlagsUnreadInCall(u64 pc, bool& returned, int budget, int depth) {
+bool A64EmitX64::FlagsUnreadInCall(u64 pc, bool& returned, int& budget, int calls) {
     const bool outer = std::exchange(flags_returned, false);
-    const bool unread = FlagsUnreadAt(pc, FlagsPath::Called, budget, depth);
+    const bool unread = FlagsUnreadAt(pc, FlagsPath::Called, budget, calls);
     returned = std::exchange(flags_returned, outer);
     return unread;
 }

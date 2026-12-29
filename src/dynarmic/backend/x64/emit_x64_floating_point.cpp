@@ -1452,7 +1452,7 @@ static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
     //   2       0110     0100000100000000 = 0x4100
     //   3       0011     0000000100000001 = 0x0101
 
-    code.mov(nzcv, 0x0101'4100'8000'0100);
+    code.mov(nzcv, code.GetJitStateInfo().nzcv_has_borrow ? 0x0001'4000'8100'0000 : 0x0101'4100'8000'0100);
     code.sete(cl);
     code.rcl(cl, 5);  // cl = ZF:CF:0000
     code.shr(nzcv, cl);

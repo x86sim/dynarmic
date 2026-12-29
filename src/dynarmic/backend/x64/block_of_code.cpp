@@ -709,7 +709,9 @@ void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
     case IR::Cond::HI:  // c & !z
     case IR::Cond::LS:  // !c | z
         sahf();
-        cmc();
+        if (!jsi.nzcv_has_borrow) {
+            cmc();
+        }
         break;
     case IR::Cond::GE:  // n == v
     case IR::Cond::LT:  // n != v

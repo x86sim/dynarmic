@@ -162,7 +162,8 @@ bool TranslatorVisitor::EXTR(bool sf, bool N, Reg Rm, Imm<6> imms, Reg Rn, Reg R
 
     const IR::U32U64 m = X(datasize, Rm);
     const IR::U32U64 n = X(datasize, Rn);
-    const IR::U32U64 result = ir.ExtractRegister(m, n, ir.Imm8(imms.ZeroExtend<u8>()));
+    const u8 lsb = imms.ZeroExtend<u8>();
+    const IR::U32U64 result = lsb == 0 ? m : Rm == Rn ? ir.RotateRight(m, ir.Imm8(lsb)) : ir.ExtractRegister(m, n, ir.Imm8(lsb));
 
     X(datasize, Rd, result);
     return true;

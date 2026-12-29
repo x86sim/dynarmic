@@ -55,6 +55,9 @@ public:
 
     void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const;
 
+    /// The guest register whose place in the JitState has this value as well (RegAlloc::SetHome)
+    std::optional<std::uint8_t> home;
+
 private:
     // Current instruction state
     size_t is_being_used_count = 0;
@@ -153,6 +156,10 @@ public:
     bool IsStored(const Argument& arg) const;
     bool IsStoredIn(const Argument& arg, size_t guest) const;
     bool IsStoredIn(const IR::Inst* value, size_t guest) const { return ValueLocation(value) == HostLocGuest(guest); }
+    /// reg's value was just stored to the guest register's place: when it has to make room it goes there, without a store
+    void SetHome(const Xbyak::Reg64& reg, size_t guest) { LocInfo(static_cast<HostLoc>(reg.getIdx())).home = static_cast<std::uint8_t>(guest); }
+    void ForgetHome(size_t guest);
+    void ForgetHomes();
     /// For a value that nothing reads
     void DefineUnread(IR::Inst* inst);
     bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
@@ -237,6 +244,7 @@ private:
 
     void SpillRegister(HostLoc loc);
     HostLoc FindFreeSpill() const;
+    bool GoHome(HostLoc loc);
 
     std::vector<HostLocInfo> hostloc_info;
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only

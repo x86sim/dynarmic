@@ -95,6 +95,7 @@ bool HostLocInfo::HasLaterUses() const {
 // The value defined next replaces what is here, which nothing reads after the current instruction.
 void HostLocInfo::Overwrite() {
     ASSERT(!HasLaterUses());
+    home.reset();
     is_being_used_count++;
     is_scratch = true;
     is_set_last_use = true;
@@ -112,6 +113,7 @@ void HostLocInfo::ReadLock() {
 
 void HostLocInfo::WriteLock() {
     ASSERT(is_being_used_count == 0);
+    home.reset();
     is_being_used_count++;
     is_scratch = true;
 }
@@ -146,6 +148,7 @@ void HostLocInfo::ReleaseAll() {
         accumulated_uses = 0;
         total_uses = 0;
         max_bit_width = 0;
+        home.reset();
     }
 
     is_being_used_count = 0;
@@ -348,7 +351,36 @@ bool RegAlloc::DefineStored(IR::Inst* inst, size_t guest) {
     return true;
 }
 
+void RegAlloc::ForgetHome(size_t guest) {
+    for (size_t i = 0; i < 16; i++) {
+        if (hostloc_info[i].home == guest) {
+            hostloc_info[i].home.reset();
+        }
+    }
+}
+
+void RegAlloc::ForgetHomes() {
+    for (size_t i = 0; i < 16; i++) {
+        hostloc_info[i].home.reset();
+    }
+}
+
+// Whether what is in the register is in the JitState too, and is taken from there from now on
+bool RegAlloc::GoHome(HostLoc loc) {
+    if (!HostLocIsGPR(loc) || !LocInfo(loc).home || in_host_call) {
+        return false;
+    }
+    const HostLoc home = HostLocGuest(*LocInfo(loc).home);
+    if (!LocInfo(home).IsEmpty()) {
+        return false;
+    }
+    LocInfo(home) = std::exchange(LocInfo(loc), {});
+    LocInfo(home).home.reset();
+    return true;
+}
+
 void RegAlloc::FreeStored(size_t guest) {
+    ForgetHome(guest);
     const HostLoc loc = HostLocGuest(guest);
     if (!LocInfo(loc).HasLaterUses()) {
         return;
@@ -356,9 +388,11 @@ void RegAlloc::FreeStored(size_t guest) {
     const HostLoc to = SelectARegister(gpr_order);
     MoveOutOfTheWay(to);
     Move(to, loc);
+    LocInfo(to).home.reset();
 }
 
 void RegAlloc::FreeAllStored() {
+    ForgetHomes();
     for (size_t guest = 0; guest < GuestLocCount; guest++) {
         FreeStored(guest);
     }
@@ -831,6 +865,9 @@ void RegAlloc::Move(HostLoc to, HostLoc from) {
     ForgetConstant(to);
 
     LocInfo(to) = std::exchange(LocInfo(from), {});
+    if (HostLocIsGuest(from) && HostLocIsGPR(to)) {
+        LocInfo(to).home = static_cast<std::uint8_t>(static_cast<size_t>(from) - FirstGuestLoc);
+    }
 }
 
 void RegAlloc::CopyToScratch(size_t bit_width, HostLoc to, HostLoc from) {
@@ -872,6 +909,10 @@ void RegAlloc::SpillRegister(HostLoc loc) {
     ASSERT_MSG(HostLocIsRegister(loc), "Only registers can be spilled");
     ASSERT_MSG(!LocInfo(loc).IsEmpty(), "There is no need to spill unoccupied registers");
     ASSERT_MSG(!LocInfo(loc).IsLocked(), "Registers that have been allocated must not be spilt");
+
+    if (GoHome(loc)) {
+        return;
+    }
 
     // x86Sim Perf 5: a GPR value that has to make room goes to a free register of the block's order before a stack slot, a
     // callee-saved one first (never displaced by a HostCall, so it does not bounce). Upstream always spilled to the

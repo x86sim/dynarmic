@@ -15,6 +15,7 @@ constexpr u32 x64_mask = 0xC101;
 constexpr size_t x64_n_flag_bit = 15;
 constexpr size_t x64_z_flag_bit = 14;
 constexpr size_t x64_c_flag_bit = 8;
+constexpr u32 x64_borrow = 1 << x64_c_flag_bit;  // see A64JitState::cpsr_nzcv
 constexpr size_t x64_v_flag_bit = 0;
 
 /// This is a constant used to create the x64 flags format from the ARM format.

@@ -54,13 +54,15 @@ struct A64JitState {
     std::array<u64, 31> reg{};
     u64 sp = 0;
 
-    u32 cpsr_nzcv = 0;
+    // As lahf and seto leave a compare in ax: N, Z and V, and in bit 8 the borrow, which is the inverse of C. Compares are what
+    // sets the flags most, and need no cmc then. The upper half may have anything.
+    u32 cpsr_nzcv = NZCV::x64_borrow;
 
     u32 GetPstate() const {
-        return NZCV::FromX64(cpsr_nzcv);
+        return NZCV::FromX64(cpsr_nzcv ^ NZCV::x64_borrow);
     }
     void SetPstate(u32 new_pstate) {
-        cpsr_nzcv = NZCV::ToX64(new_pstate);
+        cpsr_nzcv = NZCV::ToX64(new_pstate) ^ NZCV::x64_borrow;
     }
 
     alignas(64) std::array<u64, 64> vec{};  // Extension registers.

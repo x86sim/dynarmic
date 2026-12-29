@@ -190,6 +190,7 @@ void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
 // other code writes and reads the halves one by one, which 16 bytes would have to wait for.
 void A64EmitX64::FindPairMoves(A64EmitContext& ctx) {
     ctx.pair_moves.clear();
+    ctx.split_reads.clear();
     if (!ctx.folds_addresses || !code.HasHostFeature(HostFeature::AVX) || !do_not_fastmem.empty() || conf.check_halt_on_memory_access) {
         return;
     }
@@ -217,10 +218,33 @@ void A64EmitX64::FindPairMoves(A64EmitContext& ctx) {
     const auto add = [&](const Access& a, size_t ra, const Access& b, size_t rb, const IR::Inst* set_a, const IR::Inst* set_b) {
         const Access &lo = a.disp < b.disp ? a : b;
         const size_t r_lo = a.disp < b.disp ? ra : rb, r_hi = a.disp < b.disp ? rb : ra;
-        if (a.base != b.base || std::abs(a.disp - b.disp) != 8 || (r_lo + 1 != r_hi && r_hi + 1 != r_lo)) {
-            return;
+        if (a.base != b.base || std::abs(a.disp - b.disp) != 8 || (r_lo + 1 != r_hi && r_hi + 1 != r_lo) || std::min(ra, rb) % 2 == 0) {
+            return;  // (x24 and x25 are not 16 aligned bytes of the JitState)
         }
         ctx.pair_moves.push_back({a.inst, b.inst, {set_a, set_b}, std::min(ra, rb), ra, r_lo > r_hi, static_cast<s32>(lo.disp)});
+    };
+    // LDP of two registers: one access of 16 bytes, of which each half goes to a register (STP_LDP_gen)
+    const auto split = [&](IR::Block::iterator read) {
+        std::array<IR::Inst*, 2> half{}, set{};
+        auto next = std::next(read);
+        for (size_t i = 0; i < 2; i++) {
+            if (next == ctx.block.end() || next->GetOpcode() != IR::Opcode::VectorGetElement64 || next->GetArg(0).IsImmediate() || next->GetArg(0).GetInst() != &*read || next->GetArg(1).GetU8() != i) {
+                return;
+            }
+            half[i] = &*next++;
+            if (next != ctx.block.end() && next->GetOpcode() == IR::Opcode::A64SetX && !next->GetArg(1).IsImmediate() && next->GetArg(1).GetInst() == half[i]) {
+                set[i] = &*next++;
+            }
+        }
+        if (read->UseCount() != 2 || IsOrdered(read->GetArg(2).GetAccType()) || read->GetArg(1).IsImmediate()) {
+            return;
+        }
+        ctx.split_reads.push_back({&*read, half, {}});
+        for (size_t i = 0; i < 2; i++) {
+            if (set[i]) {
+                ctx.split_reads.back().guest[i] = static_cast<int>(set[i]->GetArg(0).GetA64RegRef());
+            }
+        }
     };
     std::optional<Access> before;  // the access before this one, with only additions between
     size_t before_reg = 0;
@@ -261,11 +285,77 @@ void A64EmitX64::FindPairMoves(A64EmitContext& ctx) {
         case IR::Opcode::A64GetX:
         case IR::Opcode::A64GetSP:
             break;
+        case IR::Opcode::A64ReadMemory128:
+            split(it);
+            before.reset();
+            break;
         default:
             before.reset();
             break;
         }
     }
+}
+
+// ARM promises that an LDP of two registers is one access where its address is a multiple of 16. Elsewhere it is two of 8 bytes here, as
+// 16 would have to wait for the stores of the halves, if they were just written one by one.
+bool A64EmitX64::EmitSplitRead(A64EmitContext& ctx, IR::Inst* inst) {
+    const auto it = std::find_if(ctx.split_reads.begin(), ctx.split_reads.end(), [inst](const auto& s) { return s.read == inst; });
+    if (it == ctx.split_reads.end()) {
+        return false;
+    }
+    const bool indexed = ctx.ComputedAtUse(inst->GetArg(1));
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst, indexed ? std::optional<size_t>{1} : std::nullopt);
+    Xbyak::Reg64 vaddr;
+    s32 disp = 0;
+    if (indexed) {
+        const auto sum = ctx.UseSum(inst->GetArg(1).GetInst());
+        vaddr = ctx.reg_alloc.ScratchGpr();
+        code.lea(vaddr, ptr[sum.address]);
+    } else {
+        vaddr = ctx.reg_alloc.UseGpr(args[1]);
+        disp = ctx.FoldedDisp(inst->GetArg(1));
+    }
+    std::array<Xbyak::Reg64, 2> to;
+    for (const size_t i : {1, 0}) {  // the high half is read first, as by the frontend
+        const auto p = it->guest[i] ? PinnedHost(*it->guest[i]) : std::nullopt;
+        if (p && *p != vaddr) {
+            ctx.reg_alloc.result_hint = static_cast<HostLoc>(p->getIdx());
+        }
+        to[i] = ctx.reg_alloc.ScratchGpr();
+        ctx.reg_alloc.result_hint.reset();
+    }
+    const Xbyak::Xmm both = ctx.reg_alloc.ScratchXmm();
+    const auto end = GenSharedLabel(), aligned = GenSharedLabel();
+    code.test(vaddr.cvt8(), 8);
+    (disp & 8) != 0 ? code.jnz(*aligned, code.T_NEAR) : code.jz(*aligned, code.T_NEAR);
+    for (const size_t i : {1, 0}) {
+        const u64 at = code.getCurr<u64>();
+        code.mov(to[i], qword[vaddr + disp + 8 * i]);
+        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, size_t{64}, vaddr.getIdx(), to[i].getIdx())])});
+    }
+    code.L(*end);
+    ctx.deferred_emits.emplace_back([=, this] {
+        code.L(*aligned);
+        const u64 at = code.getCurr<u64>();
+        code.vmovups(both, xword[vaddr + disp]);
+        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, size_t{128}, vaddr.getIdx(), both.getIdx())])});
+        code.vmovq(to[0], both);
+        code.vpextrq(to[1], both, 1);
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineUnread(inst);
+    ctx.reg_alloc.DefineValue(it->half[0], to[0]);
+    ctx.reg_alloc.DefineValue(it->half[1], to[1]);
+    return true;
+}
+
+void A64EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
+    auto& splits = static_cast<A64EmitContext&>(ctx).split_reads;
+    if (std::any_of(splits.begin(), splits.end(), [inst](const auto& s) { return s.half[0] == inst || s.half[1] == inst; })) {
+        ctx.reg_alloc.GetArgumentInfo(inst);
+        return;
+    }
+    EmitX64::EmitVectorGetElement64(ctx, inst);
 }
 
 // Whether inst was done with its pair, or needs nothing any more.
@@ -660,7 +750,9 @@ void A64EmitX64::EmitA64ReadMemory64(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64ReadMemory128(A64EmitContext& ctx, IR::Inst* inst) {
-    EmitMemoryRead<128, &A64::UserCallbacks::MemoryRead128>(ctx, inst);
+    if (!EmitSplitRead(ctx, inst)) {
+        EmitMemoryRead<128, &A64::UserCallbacks::MemoryRead128>(ctx, inst);
+    }
 }
 
 void A64EmitX64::EmitA64WriteMemory8(A64EmitContext& ctx, IR::Inst* inst) {
