@@ -36,6 +36,7 @@ struct Env final : A64::UserCallbacks {
     A64::Jit* jit = nullptr;
     std::vector<u32> code;
     std::vector<Access> accesses;
+    std::vector<A64::Vector> written;
     bool done = false;
 
     std::array<u64, 32> Registers() const {
@@ -58,11 +59,12 @@ struct Env final : A64::UserCallbacks {
     u32 MemoryRead32(u64 a) override { return Note(a), static_cast<u32>(At(a)); }
     u64 MemoryRead64(u64 a) override { return Note(a), At(a); }
     A64::Vector MemoryRead128(u64 a) override { return Note(a), A64::Vector{At(a), 1}; }
-    void MemoryWrite8(u64 a, u8) override { Note(a); }
-    void MemoryWrite16(u64 a, u16) override { Note(a); }
-    void MemoryWrite32(u64 a, u32) override { Note(a); }
-    void MemoryWrite64(u64 a, u64) override { Note(a); }
-    void MemoryWrite128(u64 a, A64::Vector) override { Note(a); }
+    void Write(u64 a, A64::Vector v) { Note(a), written.push_back(v); }
+    void MemoryWrite8(u64 a, u8 v) override { Write(a, {v, 0}); }
+    void MemoryWrite16(u64 a, u16 v) override { Write(a, {v, 0}); }
+    void MemoryWrite32(u64 a, u32 v) override { Write(a, {v, 0}); }
+    void MemoryWrite64(u64 a, u64 v) override { Write(a, {v, 0}); }
+    void MemoryWrite128(u64 a, A64::Vector v) override { Write(a, v); }
     void InterpreterFallback(u64, size_t) override { FAIL("interpreted"); }
     void CallSVC(u32) override {
         done = true;
@@ -96,7 +98,7 @@ struct Phone {
         conf.recompile_on_exclusive_fastmem_failure = false;
         conf.enable_cycle_counting = false;
         conf.shared_translations = true;
-        conf.pinned_regs = {31, 0, 8, 19, 1, 30, 20, 9, 10};
+        conf.pinned_regs = {31, 0, 8, 19, 1, 30, 20, 29, 9, 10};
         shared = A64::Jit::MakeSharedCode(conf);
         jit.emplace(conf, shared);
         env.jit = &*jit;
@@ -105,6 +107,7 @@ struct Phone {
         jit->SetPC(pc);
         env.done = false;
         env.accesses.clear();
+        env.written.clear();
         while (!env.done) {
             jit->Run();
         }
@@ -224,6 +227,108 @@ TEST_CASE("x86Sim: a fault of an access whose address has several parts", "[a64]
             before[t] = Env::At(address) & (~u64(0) >> (64 - (8 << size)));
         }
         REQUIRE(phone.env.Registers() == before);
+    }
+}
+
+TEST_CASE("x86Sim: a compare's flags survive accesses that fault", "[a64][x86sim]") {
+    Phone phone;
+    auto& code = phone.env.code;
+    for (u32 cond = 0; cond < 14; cond++) {
+        code.insert(code.end(), {
+            0xEB01001F,                          // cmp x0, x1
+            0xF9400045,                          // ldr x5, [x2]
+            0x3900046B,                          // strb w11, [x3, #1]
+            0xFD400C40,                          // ldr d0, [x2, #24]
+            0xA9425BF5,                          // ldp x21, x22, [sp, #32]
+            0xF900007F,                          // str xzr, [x3]
+            0x9A9F07E4 | (cond ^ 1) << 12,       // cset x4, cond
+            0x9A8604C7,                          // csinc x7, x6, x6, eq: the same flags once more
+            kCmpX5X5, kSvc});
+    }
+    phone.Start();
+    for (u32 cond = 0; cond < 14; cond++) {
+        for (const auto& [a, b] : {std::pair<u64, u64>{1, 2}, {2, 2}, {3, 2}, {u64(1) << 63, 1}, {1, u64(1) << 63}}) {
+            phone.jit->SetRegister(0, a);
+            phone.jit->SetRegister(1, b);
+            phone.jit->SetRegister(2, 0x100000);
+            phone.jit->SetRegister(3, 0x200000);
+            phone.jit->SetRegister(6, 7);
+            phone.jit->SetSP(0x300000);
+            phone.Run(kCode + cond * 40);
+            CAPTURE(cond, a, b);
+            CHECK(phone.jit->GetRegister(4) == Holds(cond, Compare(a, b)));
+            CHECK(phone.jit->GetRegister(7) == (a == b ? 7 : 8));
+            CHECK(phone.jit->GetRegister(5) == Env::At(0x100000));
+        }
+    }
+}
+
+TEST_CASE("x86Sim: pairs of registers and scalars moved by accesses that fault", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {
+        0xA90157F6,  // stp x22, x21, [sp, #16]: x21 and x22 as 16 bytes, exchanged
+        0xA90263F7,  // stp x23, x24, [sp, #32]
+        0xA94367FA,  // ldp x26, x25, [sp, #48]
+        0xA94473FB,  // ldp x27, x28, [sp, #64]
+        0xBD000021,  // str s1, [x1]
+        0xFD000422,  // str d2, [x1, #8]
+        0xBD401023,  // ldr s3, [x1, #16]
+        0xFD400C24,  // ldr d4, [x1, #24]
+        0xA9BE7BFD,  // stp x29, x30, [sp, #-32]!
+        0xF900083F,  // str xzr, [x1, #16]
+        kCmpX5X5, kSvc};
+    phone.Start();
+    for (size_t i = 21; i <= 30; i++) {
+        phone.jit->SetRegister(i, 0x1111 * i);
+    }
+    phone.jit->SetRegister(1, 0x100000);
+    phone.jit->SetSP(0x200000);
+    phone.jit->SetVector(1, {0x1234567811223344, 5});
+    phone.jit->SetVector(2, {0x5566778899AABBCC, 6});
+    phone.Run(kCode);
+
+    const auto& w = phone.env.written;
+    REQUIRE(w.size() == 7);
+    CHECK(w[0] == A64::Vector{0x1111 * 22, 0x1111 * 21});
+    CHECK(w[1] == A64::Vector{0x1111 * 23, 0x1111 * 24});
+    CHECK(w[2] == A64::Vector{0x11223344, 0});
+    CHECK(w[3] == A64::Vector{0x5566778899AABBCC, 0});
+    CHECK((w[4][0] == 0x1111 * 29 && w[5][0] == 0x1111 * 30));
+    CHECK(w[6][0] == 0);
+    CHECK(phone.jit->GetRegister(26) == Env::At(0x200030));
+    CHECK(phone.jit->GetRegister(25) == 1);  // (the upper half of what MemoryRead128 says)
+    CHECK(phone.jit->GetRegister(27) == Env::At(0x200040));
+    CHECK(phone.jit->GetRegister(28) == 1);
+    CHECK(phone.jit->GetVector(3) == A64::Vector{static_cast<u32>(Env::At(0x100010)), 0});
+    CHECK(phone.jit->GetVector(4) == A64::Vector{Env::At(0x100018), 0});
+    CHECK(phone.jit->GetSP() == 0x200000 - 32);
+    for (const Access& a : phone.env.accesses) {
+        const bool written_back = a.address == 0x100010 && &a == &phone.env.accesses.back();
+        CHECK(a.regs[31] == (written_back ? 0x200000 - 32 : 0x200000));  // the base changes once both stores are done
+    }
+}
+
+TEST_CASE("x86Sim: ldp of two registers is one access where its address is a multiple of 16", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {0xA9408829, 0xA9408821, kSvc};  // ldp x9, x2, [x1, #8]; ldp x1, x2, [x1, #8]
+    phone.Start();
+    for (const u64 base : {0x100000, 0x100008}) {
+        phone.jit->SetRegister(1, base);
+        phone.Run(kCode);
+        const auto& a = phone.env.accesses;
+        CAPTURE(base);
+        if (base % 16 == 8) {
+            REQUIRE(a.size() == 2);
+            CHECK((a[0].address == base + 8 && a[1].address == base + 8));
+            CHECK(phone.jit->GetRegister(2) == 1);
+        } else {
+            REQUIRE(a.size() == 4);
+            CHECK((a[2].address == base + 16 && a[3].address == base + 8));
+            CHECK(a[3].regs[1] == base);  // the base is still there for the second access
+            CHECK(phone.jit->GetRegister(2) == Env::At(base + 16));
+        }
+        CHECK(phone.jit->GetRegister(9) == Env::At(base + 8));
+        CHECK(phone.jit->GetRegister(1) == Env::At(base + 8));
     }
 }
 
