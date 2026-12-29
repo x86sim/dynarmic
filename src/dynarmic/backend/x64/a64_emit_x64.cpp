@@ -53,6 +53,7 @@
 #include "dynarmic/common/crypto/qarma.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/a64_types.h"
+#include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -298,9 +299,39 @@ std::string A64EmitX64::BlockCountHistogram() {
     return s;
 }
 
-// Instructions that only move values, or add with an lea: the host flags survive them (while RegAlloc::preserve_flags is set).
-static bool KeepsHostFlags(const IR::Inst& inst) {
+static bool IsOrderedAccess(IR::AccType t) {
+    return t == IR::AccType::ORDERED || t == IR::AccType::ORDEREDRW || t == IR::AccType::LIMITEDORDERED;
+}
+
+// Instructions that only move values, or add with an lea: the host flags survive them (while RegAlloc::preserve_flags is set). So do
+// plain loads and stores: the fallback of one that faults keeps them (GenFastmemFallbacks).
+bool A64EmitX64::KeepsHostFlags(const A64EmitContext& ctx, const IR::Inst& inst) {
     switch (inst.GetOpcode()) {
+    case IR::Opcode::A64ReadMemory8:
+    case IR::Opcode::A64ReadMemory16:
+    case IR::Opcode::A64ReadMemory32:
+    case IR::Opcode::A64ReadMemory64:
+        return ctx.folds_addresses && !IsOrderedAccess(inst.GetArg(2).GetAccType());
+    case IR::Opcode::A64WriteMemory8:
+    case IR::Opcode::A64WriteMemory16:
+    case IR::Opcode::A64WriteMemory32:
+    case IR::Opcode::A64WriteMemory64:
+    case IR::Opcode::A64WriteMemory128:
+        return ctx.folds_addresses && !IsOrderedAccess(inst.GetArg(3).GetAccType());
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::ZeroExtendByteToLong:
+    case IR::Opcode::ZeroExtendHalfToLong:
+    case IR::Opcode::SignExtendByteToWord:
+    case IR::Opcode::SignExtendHalfToWord:
+    case IR::Opcode::SignExtendByteToLong:
+    case IR::Opcode::SignExtendHalfToLong:
+    case IR::Opcode::SignExtendWordToLong:
+    case IR::Opcode::LeastSignificantByte:
+    case IR::Opcode::LeastSignificantHalf:
+    case IR::Opcode::Not32:
+    case IR::Opcode::Not64:
+    case IR::Opcode::A64SetQ:
     case IR::Opcode::A64GetW:
     case IR::Opcode::A64GetX:
     case IR::Opcode::A64GetSP:
@@ -437,7 +468,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         const bool select = op == IR::Opcode::ConditionalSelect32 || op == IR::Opcode::ConditionalSelect64 || op == IR::Opcode::ConditionalSelectNZCV;
         const bool conditional_compare = ctx.ConditionalCompareOf(inst) != nullptr;
         ASSERT(!conditional_compare || flags_before);
-        const bool keeps_flags = select ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) >= 0 : (KeepsHostFlags(*inst) || conditional_compare);
+        const bool keeps_flags = select ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) >= 0 : (KeepsHostFlags(ctx, *inst) || conditional_compare);
         host_flags_hold_nzcv = flags_before && (op == IR::Opcode::A64SideExitIf || select || keeps_flags);
         ctx.reg_alloc.preserve_flags = flags_before && keeps_flags;
         // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit (TestBit: CF)
@@ -677,14 +708,28 @@ static bool OnlyComputes(IR::Opcode op) {
 bool A64EmitX64::EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it) {
     IR::Inst* const inst = &*it;
     const IR::Opcode op = inst->GetOpcode();
-    if ((op != IR::Opcode::Add64 && op != IR::Opcode::Sub64 && op != IR::Opcode::And64 && op != IR::Opcode::Or64 && op != IR::Opcode::Eor64) || inst->UseCount() != 1 || inst->HasAssociatedPseudoOperation() ||
-        ctx.ComputedAtUse(IR::Value{inst}) || ctx.ComputedAtUse(inst->GetArg(1)) || ctx.IsFoldedAdd(inst)) {
+    if (op != IR::Opcode::Add64 && op != IR::Opcode::Sub64 && op != IR::Opcode::And64 && op != IR::Opcode::Or64 && op != IR::Opcode::Eor64) {
+        return false;
+    }
+    // adds and subs: the flags, and their SetNZCV, come before the SetX
+    IR::Inst* const flags = inst->HasAssociatedPseudoOperation() ? inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp) : nullptr;
+    if (inst->HasAssociatedPseudoOperation() && !(flags && inst->UseCount() == 2 && (op == IR::Opcode::Add64 || op == IR::Opcode::Sub64) && &*std::next(it) == flags)) {
+        return false;
+    }
+    if (inst->UseCount() != (flags ? 2 : 1) || ctx.ComputedAtUse(IR::Value{inst}) || ctx.ComputedAtUse(inst->GetArg(1)) || ctx.IsFoldedAdd(inst)) {
         return false;
     }
     if ((op == IR::Opcode::Add64 || op == IR::Opcode::Sub64) && !(inst->GetArg(2).IsImmediate() && inst->GetArg(2).GetU1() == (op == IR::Opcode::Sub64))) {
         return false;
     }
-    const auto next = std::next(it);
+    auto next = std::next(it);
+    if (flags) {
+        ++next;
+        if (next == ctx.block.end() || next->GetOpcode() != IR::Opcode::A64SetNZCV || next->GetArg(0).IsImmediate() || next->GetArg(0).GetInst() != flags || flags->UseCount() != 1) {
+            return false;
+        }
+        ++next;
+    }
     if (next == ctx.block.end() || next->GetOpcode() != IR::Opcode::A64SetX || next->GetArg(1).IsImmediate() || next->GetArg(1).GetInst() != inst) {
         return false;
     }
@@ -700,7 +745,11 @@ bool A64EmitX64::EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it) {
     if (const IR::Value v = inst->GetArg(other); v.IsImmediate() && v.GetImmediateAsS64() != static_cast<s32>(v.GetImmediateAsS64())) {
         return false;
     }
+    const bool saves_flags = flags && !ctx.FlagsOnly(flags);
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (saves_flags) {
+        ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
+    }
     ctx.reg_alloc.ForgetHome(guest);
     const auto to = qword[r15 + GuestRegOffset(static_cast<int>(guest))];
     const auto emit = [&](const auto& value) {
@@ -716,6 +765,16 @@ bool A64EmitX64::EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it) {
         emit(static_cast<u32>(args[other].GetImmediateS32()));
     } else {
         emit(ctx.reg_alloc.UseGpr(args[other]));
+    }
+    if (saves_flags) {
+        if (op == IR::Opcode::Add64) {
+            code.cmc();  // (A64JitState::cpsr_nzcv)
+        }
+        code.lahf();
+        code.seto(code.al);
+        ctx.reg_alloc.DefineValue(flags, rax);
+    } else if (flags) {
+        ctx.reg_alloc.DefineUnread(flags);
     }
     ctx.reg_alloc.DefineUnread(inst);
     set_in_place = &*next;
@@ -4178,7 +4237,7 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                 needed = true;
                 break;
             default:
-                held = held && KeepsHostFlags(*insts[m]);
+                held = held && KeepsHostFlags(ctx, *insts[m]);
                 break;
             }
         }

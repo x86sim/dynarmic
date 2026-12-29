@@ -288,6 +288,7 @@ protected:
     // the same with the guest PC in the register of this number, and not stored
     std::array<const void*, 16> call_stack_miss_from{}, br_check_from{};
     bool EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it);
+    static bool KeepsHostFlags(const A64EmitContext& ctx, const IR::Inst& inst);
     const IR::Inst* set_in_place = nullptr;  // the SetX that EmitInPlace did
     const void* terminal_handler_call_check = nullptr;
     std::optional<u64> x30_stored;  // the constant the block being emitted stored to x30 last

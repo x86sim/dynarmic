@@ -556,11 +556,15 @@ void A64EmitX64::GenFastmemFallbacks() {
             return loc != except && !(HostLocIsGPR(loc) && IsPinnedHost(static_cast<int>(loc)));
         });
         if (save) {
+            code.pushfq();  // the translated code may count on them after the access (KeepsHostFlags)
+            code.sub(rsp, 8);
             ABI_PushRegistersAndAdjustStack(code, regs);
             EmitPinnedStore();
         } else {
             ABI_PopRegistersAndAdjustStack(code, regs);
             EmitPinnedLoad(kPinnedAll, except);
+            code.add(rsp, 8);
+            code.popfq();
         }
         bytes.assign(start, code.getCurr());
     };
