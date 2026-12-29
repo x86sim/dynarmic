@@ -4346,6 +4346,12 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
     if (const auto [store_then, store_else] = std::exchange(store_flags_to, {}); store_then || store_else) {
         const HostFlags kind = host_flags_kind;
         const auto& to = store_then ? to_then : to_else;
+        if (const auto& other = store_then ? to_else : to_then; other && in_loop) {  // the way round the loop, most likely
+            EmitRel32Link(store_then ? cc ^ 1 : cc, *other);
+            EmitStoreFlags(kind);
+            EmitTerminal(store_then ? then_ : else_, initial_location, is_single_step);
+            return;
+        }
         const auto stored = std::make_shared<Xbyak::Label>();
         code.JCC(store_then ? cc : cc ^ 1, *stored, code.T_NEAR);
         EmitTerminal(store_then ? else_ : then_, initial_location, is_single_step);

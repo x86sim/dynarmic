@@ -336,6 +336,7 @@ template<size_t fsize>
 struct ScalarStep {
     typename ThreeOp<fsize>::Vex op;
     Xbyak::Xmm result, op1, op2;
+    bool swapped;  // computed as op2, op1: another NaN if both are one
 };
 
 // The operation, after those that only compute its operands (A64EmitX64::FindComputedAtUse)
@@ -349,13 +350,17 @@ Xbyak::Xmm EmitScalarSteps(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, 
         op[i] = computed[i] ? EmitScalarSteps<fsize>(code, ctx, inst->GetArg(i).GetInst(), steps) : ctx.reg_alloc.UseXmm(args[i]);
     }
     ctx.reg_alloc.result_hint = hint;
-    if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
-        ctx.upper_zero.emplace_back(inst, fsize);  // what is above the result is the first operand's
+    // what is above the result is the first operand's
+    const IR::Opcode opcode = inst->GetOpcode();
+    const bool commutes = opcode == IR::Opcode::FPAdd32 || opcode == IR::Opcode::FPAdd64 || opcode == IR::Opcode::FPMul32 || opcode == IR::Opcode::FPMul64;
+    const bool swapped = commutes && !ctx.IsUpperZero(inst->GetArg(0), fsize) && ctx.IsUpperZero(inst->GetArg(1), fsize);
+    if (swapped || ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+        ctx.upper_zero.emplace_back(inst, fsize);
     }
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
-    const auto vex = ThreeOp<fsize>::Of(inst->GetOpcode()).vex;
-    (code.*vex)(result, op[0], op[1]);
-    steps.push_back({vex, result, op[0], op[1]});
+    const auto vex = ThreeOp<fsize>::Of(opcode).vex;
+    (code.*vex)(result, op[swapped], op[!swapped]);
+    steps.push_back({vex, result, op[0], op[1], swapped});
     return result;
 }
 
@@ -378,7 +383,7 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         result = ctx.reg_alloc.ScratchXmm();
         code.movaps(result, op1);
         (code.*ThreeOp<fsize>::Of(inst->GetOpcode()).legacy)(result, op2);
-        steps.push_back({nullptr, result, op1, op2});
+        steps.push_back({nullptr, result, op1, op2, false});
     }
 
     if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
@@ -396,7 +401,7 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
             code.push(rax);  // rarely run: no register is kept for it
             for (const auto& step : steps) {
                 Xbyak::Label op_are_nans, done;
-                if (steps.size() > 1) {
+                if (steps.size() > 1 || step.swapped) {
                     (code.*step.op)(step.result, step.op1, step.op2);
                     FCODE(ucomis)(step.result, step.result);
                     code.jnp(done, code.T_NEAR);
