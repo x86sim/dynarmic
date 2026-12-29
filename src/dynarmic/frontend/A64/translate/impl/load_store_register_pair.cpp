@@ -49,6 +49,7 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     const size_t datasize = 8 << scale;
     const u64 offset = imm7.SignExtend<u64>() << scale;
 
+    const IR::U64 base = address;
     if (!postindex) {
         address = ir.Add(address, ir.Imm64(offset));
     }
@@ -105,9 +106,7 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     }
 
     if (wback) {
-        if (postindex) {
-            address = ir.Add(address, ir.Imm64(offset));
-        }
+        address = ir.Add(base, ir.Imm64(offset));
 
         if (Rn == Reg::SP) {
             SP(64, address);
@@ -143,6 +142,7 @@ bool TranslatorVisitor::STP_LDP_fpsimd(Imm<2> opc, bool not_postindex, bool wbac
     const u64 offset = imm7.SignExtend<u64>() << scale;
     const size_t dbytes = datasize / 8;
 
+    const IR::U64 base = address;
     if (!postindex) {
         address = ir.Add(address, ir.Imm64(offset));
     }
@@ -175,9 +175,7 @@ bool TranslatorVisitor::STP_LDP_fpsimd(Imm<2> opc, bool not_postindex, bool wbac
     }
 
     if (wback) {
-        if (postindex) {
-            address = ir.Add(address, ir.Imm64(offset));
-        }
+        address = ir.Add(base, ir.Imm64(offset));
 
         if (Rn == Reg::SP) {
             SP(64, address);

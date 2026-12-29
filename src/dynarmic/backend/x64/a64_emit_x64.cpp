@@ -479,7 +479,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         reg_alloc.result_hint = ResultHint(block, iter);
 
         // Call the relevant Emit* member function.
-        switch (inst->GetOpcode()) {
+        if (flags_before || !EmitInPlace(ctx, iter)) switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)            \
     case IR::Opcode::name:                 \
         A64EmitX64::Emit##name(ctx, inst); \
@@ -670,6 +670,56 @@ static bool OnlyComputes(IR::Opcode op) {
     default:
         return false;
     }
+}
+
+// add, sub, and, orr, eor of a guest register without a host register into the same one: the instruction does it in memory. Changes the
+// host flags. The SetX after it is done too then.
+bool A64EmitX64::EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it) {
+    IR::Inst* const inst = &*it;
+    const IR::Opcode op = inst->GetOpcode();
+    if ((op != IR::Opcode::Add64 && op != IR::Opcode::Sub64 && op != IR::Opcode::And64 && op != IR::Opcode::Or64 && op != IR::Opcode::Eor64) || inst->UseCount() != 1 || inst->HasAssociatedPseudoOperation() ||
+        ctx.ComputedAtUse(IR::Value{inst}) || ctx.ComputedAtUse(inst->GetArg(1)) || ctx.IsFoldedAdd(inst)) {
+        return false;
+    }
+    if ((op == IR::Opcode::Add64 || op == IR::Opcode::Sub64) && !(inst->GetArg(2).IsImmediate() && inst->GetArg(2).GetU1() == (op == IR::Opcode::Sub64))) {
+        return false;
+    }
+    const auto next = std::next(it);
+    if (next == ctx.block.end() || next->GetOpcode() != IR::Opcode::A64SetX || next->GetArg(1).IsImmediate() || next->GetArg(1).GetInst() != inst) {
+        return false;
+    }
+    const size_t guest = static_cast<size_t>(next->GetArg(0).GetA64RegRef());
+    const auto is_old_value = [&](const IR::Value& v) { return !v.IsImmediate() && v.GetInst()->UseCount() == 1 && ctx.reg_alloc.IsStoredIn(v.GetInst(), guest); };
+    size_t other = 1;
+    if (!is_old_value(inst->GetArg(0))) {
+        if (op == IR::Opcode::Sub64 || !is_old_value(inst->GetArg(1))) {
+            return false;
+        }
+        other = 0;
+    }
+    if (const IR::Value v = inst->GetArg(other); v.IsImmediate() && v.GetImmediateAsS64() != static_cast<s32>(v.GetImmediateAsS64())) {
+        return false;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.ForgetHome(guest);
+    const auto to = qword[r15 + GuestRegOffset(static_cast<int>(guest))];
+    const auto emit = [&](const auto& value) {
+        switch (op) {
+        case IR::Opcode::Add64: code.add(to, value); break;
+        case IR::Opcode::Sub64: code.sub(to, value); break;
+        case IR::Opcode::And64: code.and_(to, value); break;
+        case IR::Opcode::Or64: code.or_(to, value); break;
+        default: code.xor_(to, value); break;
+        }
+    };
+    if (args[other].IsImmediate()) {
+        emit(static_cast<u32>(args[other].GetImmediateS32()));
+    } else {
+        emit(ctx.reg_alloc.UseGpr(args[other]));
+    }
+    ctx.reg_alloc.DefineUnread(inst);
+    set_in_place = &*next;
+    return true;
 }
 
 // The host register of the pinned guest register that `it`'s result is written to soon, for operations that only compute and plain
@@ -2743,6 +2793,23 @@ void A64EmitX64::GenTerminalHandlers() {
         code.jmp(rcx);
         code.L(halted);
         code.jmp(code.GetForceReturnFromRunCodeAddress());
+
+        for (int i = 0; i < 16; i++) {
+            if (i == rsp.getIdx() || i == r15.getIdx()) {
+                continue;
+            }
+            const Xbyak::Reg64 from{i};
+            call_stack_miss_from[static_cast<size_t>(i)] = i == 0 ? terminal_handler_call_stack_miss : code.getCurr<const void*>();
+            if (i != 0) {
+                code.mov(rax, from);
+                code.jmp(terminal_handler_call_stack_miss);
+            }
+            if (terminal_handler_br_check) {
+                br_check_from[static_cast<size_t>(i)] = code.getCurr<const void*>();
+                code.mov(qword[r15 + JSO(pc)], from);
+                code.jmp(terminal_handler_br_check);
+            }
+        }
     }
     calculate_location_descriptor();
     code.mov(eax, dword[r15 + JSO(rsb_ptr)]);
@@ -2874,7 +2941,9 @@ void A64EmitX64::GenTerminalHandlers() {
         Xbyak::Label miss;
         code.test(dword[r15 + JSO(fpcr)], static_cast<u32>(A64::LocationDescriptor::fpcr_mask));  // see InlineDispatch
         code.jnz(miss, code.T_NEAR);
-        code.jmp(EmitDispatchProbe(miss));
+        const Xbyak::Address to = EmitDispatchProbe(rax);
+        code.jne(miss, code.T_NEAR);
+        code.jmp(to);
         code.L(miss);
     }
     code.mov(qword[r15 + JSO(pc)], rax);
@@ -3179,7 +3248,8 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (const auto* pair = ctx.PairMoveOf(inst); pair && pair->done) {
+    if (const auto* pair = ctx.PairMoveOf(inst); (pair && pair->done) || inst == set_in_place) {
+        set_in_place = nullptr;
         return;
     }
     if (inst->GetArg(0).GetA64RegRef() == A64::Reg::R30) {
@@ -3328,10 +3398,12 @@ void A64EmitX64::EmitA64SetPC(A64EmitContext& ctx, IR::Inst* inst) {
         ((!pending_call && conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && boost::get<IR::Term::PopRSBHint>(&ctx.block.TerminalRef())) ||
          boost::get<IR::Term::FastDispatchHint>(&ctx.block.TerminalRef()))) {
         const Xbyak::Reg64 pc = ctx.reg_alloc.UseGpr(args[0]);
-        if (pc != rax) {
+        if (pc != rcx) {
+            pc_in_reg = pc;  // the terminal needs no other register but rcx
+        } else {
             code.mov(rax, pc);
+            pc_in_rax = true;
         }
-        pc_in_rax = true;
         return;
     }
     const auto addr = qword[r15 + JSO(pc)];
@@ -3346,16 +3418,16 @@ void A64EmitX64::EmitA64SetPC(A64EmitContext& ctx, IR::Inst* inst) {
     }
 }
 
-void A64EmitX64::LoadTerminalPC() {
+// The register that the guest PC the terminal goes to is in
+Xbyak::Reg64 A64EmitX64::TerminalPC() {
     if (pc_in_reg) {
-        if (*pc_in_reg != rax) {
-            code.mov(rax, *pc_in_reg);
-        }
-        pc_in_reg.reset();
-    } else if (!pc_in_rax) {
+        return *std::exchange(pc_in_reg, std::nullopt);
+    }
+    if (!pc_in_rax) {
         code.mov(rax, qword[r15 + JSO(pc)]);
     }
     pc_in_rax = false;
+    return rax;
 }
 
 void A64EmitX64::StoreTerminalPC() {
@@ -3612,13 +3684,15 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
     push_return();
     if (boost::get<IR::Term::FastDispatchHint>(&terminal) && InlineDispatch(initial_location)) {
         const auto miss = std::make_shared<Xbyak::Label>(), back = std::make_shared<Xbyak::Label>();
-        LoadTerminalPC();
-        code.call(EmitDispatchProbe(*miss));
+        const Xbyak::Reg64 pc = TerminalPC();
+        const Xbyak::Address to = EmitDispatchProbe(pc);
+        code.jne(*miss, code.T_NEAR);
+        code.call(to);
         code.L(*back);
         EmitCallReturnSite(next);
-        terminal_cold.push_back([this, miss, back] {
+        terminal_cold.push_back([this, miss, back, from = pc] {
             code.L(*miss);
-            code.mov(qword[r15 + JSO(pc)], rax);
+            code.mov(qword[r15 + JSO(pc)], from);
             code.call(terminal_handler_fast_dispatch_hint);  // a call here too: the host predicts returns by its calls
             code.jmp(*back, code.T_NEAR);
         });
@@ -3635,13 +3709,13 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
 // calls in bounds, by one compare of rsp: HaltExecution takes the room away. This is their other side; it comes back to go_on.
 // target: where the guest goes, if [r15 + pc] doesn't say.
 void A64EmitX64::EmitNoRoom(std::shared_ptr<Xbyak::Label> full, std::shared_ptr<Xbyak::Label> go_on, std::optional<IR::LocationDescriptor> target) {
-    terminal_cold.push_back([this, full, go_on, target, pc_unstored = pc_in_rax] {
+    terminal_cold.push_back([this, full, go_on, target, pc = pc_in_rax ? std::optional{rax} : pc_in_reg] {
         code.L(*full);
         if (target) {
             code.mov(rax, A64::LocationDescriptor{*target}.PC());
-        }
-        if (target || pc_unstored) {
             code.mov(qword[r15 + JSO(pc)], rax);
+        } else if (pc) {
+            code.mov(qword[r15 + JSO(pc)], *pc);
         }
         code.lea(rax, ptr[code.rip + *go_on]);
         code.jmp(terminal_handler_call_check);
@@ -3672,7 +3746,7 @@ std::pair<const u8*, const u8*> A64EmitX64::ColdCode(const u8* link_stub) {
             p += 2;
         } else if ((w & 0xFFFF) == 0xB848) {  // mov rax, imm64
             p += 10;
-        } else if (w == 0x478949) {  // mov [r15 + disp8], rax
+        } else if ((p[0] == 0x49 || p[0] == 0x4D) && p[1] == 0x89 && (p[2] & 0xC7) == 0x47) {  // mov [r15 + disp8], r64
             p += 4;
         } else if (w == 0xC0C748 || w == 0x878949 || w == 0x058D48) {  // mov rax, simm32; mov [r15 + disp32], rax; lea rax, [rip + disp32]
             p += 7;
@@ -4262,9 +4336,9 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor, 
     }
 
     if (code.HostCallStack()) {
-        LoadTerminalPC();
-        code.cmp(rax, qword[rsp + 8]);
-        code.jne(terminal_handler_call_stack_miss);  // stores rax
+        const Xbyak::Reg64 pc = TerminalPC();
+        code.cmp(pc, qword[rsp + 8]);
+        code.jne(call_stack_miss_from[static_cast<size_t>(pc.getIdx())]);
         code.ret();
         return;
     }
@@ -4278,16 +4352,15 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
         code.ReturnFromRunCode();
         return;
     }
-    if (InlineDispatch(initial_location)) {
-        Xbyak::Label miss;
-        LoadTerminalPC();
-        if (code.HostCallStack()) {
-            code.cmp(rsp, qword[r15 + JSO(call_stack_limit)]);  // see EmitNoRoom
-            code.jb(miss);
-        }
-        code.jmp(EmitDispatchProbe(miss));
-        code.L(miss);
-        pc_in_rax = true;
+    if (InlineDispatch(initial_location) && br_check_from[0]) {
+        const Xbyak::Reg64 pc = TerminalPC();
+        const void* const miss = br_check_from[static_cast<size_t>(pc.getIdx())];
+        code.cmp(rsp, qword[r15 + JSO(call_stack_limit)]);  // see EmitNoRoom
+        code.jb(miss);
+        const Xbyak::Address to = EmitDispatchProbe(pc);
+        code.jne(miss);
+        code.jmp(to);
+        return;
     }
     StoreTerminalPC();
     code.jmp(terminal_handler_br_check ? terminal_handler_br_check : terminal_handler_fast_dispatch_hint);
@@ -4301,13 +4374,12 @@ bool A64EmitX64::InlineDispatch(IR::LocationDescriptor location) const {
            (A64::LocationDescriptor{location}.FPCR().Value() & A64::LocationDescriptor::fpcr_mask) == 0;
 }
 
-// rax: the guest PC, kept. Returns where its code's address is. Uses rcx.
-Xbyak::Address A64EmitX64::EmitDispatchProbe(Xbyak::Label& miss) {
+// Returns where the address of its code is. Uses rcx.
+Xbyak::Address A64EmitX64::EmitDispatchProbe(const Xbyak::Reg64& pc) {
     static_assert(sizeof(A64JitState::Dispatch) == 16);
-    code.mov(ecx, eax);
+    code.mov(ecx, pc.cvt32());
     code.and_(ecx, static_cast<u32>((A64JitState::kDispatchEntries - 1) * 4));
-    code.cmp(rax, qword[r15 + rcx * 4 + JSO(dispatch)]);
-    code.jne(miss, code.T_NEAR);
+    code.cmp(pc, qword[r15 + rcx * 4 + JSO(dispatch)]);
     return qword[r15 + rcx * 4 + JSO(dispatch) + offsetof(A64JitState::Dispatch, code)];
 }
 

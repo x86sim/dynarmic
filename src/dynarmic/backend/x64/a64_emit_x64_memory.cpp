@@ -150,6 +150,11 @@ void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
                 ctx.computed_at_use.push_back(inst.GetArg(0).GetInst());
             }
             break;
+        case IR::Opcode::GetNZCVFromOp:
+            if (computes(0, IR::Opcode::And32) || computes(0, IR::Opcode::And64)) {
+                ctx.computed_at_use.push_back(inst.GetArg(0).GetInst());
+            }
+            break;
         case IR::Opcode::SignExtendByteToWord:
         case IR::Opcode::SignExtendByteToLong:
         case IR::Opcode::ZeroExtendByteToWord:

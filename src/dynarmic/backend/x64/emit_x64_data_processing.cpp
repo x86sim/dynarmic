@@ -1046,11 +1046,11 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
 
     // Consider using LEA.
     if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && !carry_in.GetImmediateU1()) {
-        if (args[1].IsImmediate() && args[1].FitsInImmediateS32()) {
+        if (HasImm32(args[1], bitsize)) {
             const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
             const Xbyak::Reg result = ctx.reg_alloc.ResultGpr().changeBit(bitsize);
 
-            code.lea(result, code.ptr[op1.cvt64() + args[1].GetImmediateS32()]);
+            code.lea(result, code.ptr[op1.cvt64() + static_cast<s32>(GetImm32(args[1], bitsize))]);
 
             ctx.reg_alloc.DefineValue(inst, result);
         } else {
@@ -1438,6 +1438,9 @@ static bool EmitMask(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, RegAll
 }
 
 void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;  // only its flags are read: EmitGetNZCVFromOp tests them
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.OrderForScratch(args);
     if (EmitMask(code, ctx, inst, args, 32)) {
@@ -1461,6 +1464,9 @@ void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;  // only its flags are read: EmitGetNZCVFromOp tests them
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.OrderForScratch(args);
     if (EmitMask(code, ctx, inst, args, 64)) {

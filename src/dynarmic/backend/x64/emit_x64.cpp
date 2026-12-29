@@ -509,7 +509,8 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
         return;
     }
 
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool tested = ctx.ComputedAtUse(inst->GetArg(0));  // And32 / And64 whose result nothing reads: a test
+    auto args = ctx.reg_alloc.GetArgumentInfo(tested ? inst->GetArg(0).GetInst() : inst);
 
     const int bitsize = [&] {
         switch (args[0].GetType()) {
@@ -526,6 +527,33 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
         }
     }();
 
+    if (tested) {
+        if (!ctx.FlagsOnly(inst)) {
+            ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
+        }
+        const bool narrow = bitsize == 32 || (args[1].FitsInImmediateS32() && args[1].GetImmediateU64() <= 0x7FFF'FFFF);  // N is 0 for both
+        OpArg b = args[1].IsImmediate() && (narrow || args[1].FitsInImmediateS32()) ? OpArg{Xbyak::Reg64{0}} : OpArg{ctx.reg_alloc.UseGpr(args[1])};
+        const bool immediate = args[1].IsImmediate() && (narrow || args[1].FitsInImmediateS32());
+        OpArg a = ctx.reg_alloc.UseOpArg(args[0]);
+        a.setBit(narrow && immediate ? 32 : bitsize);
+        if (immediate) {
+            code.test(*a, static_cast<u32>(args[1].GetImmediateU64()));
+        } else {
+            b.setBit(bitsize);
+            code.test(*a, static_cast<const Xbyak::Reg&>(*b));
+        }
+        if (ctx.FlagsOnly(inst)) {
+            ctx.reg_alloc.DefineUnread(inst);
+            return;
+        }
+        if (code.GetJitStateInfo().nzcv_has_borrow) {
+            code.stc();  // C is 0
+        }
+        code.lahf();
+        code.mov(al, 0);
+        ctx.reg_alloc.DefineValue(inst, rax);
+        return;
+    }
     const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     const Xbyak::Reg value = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
     code.test(value, value);

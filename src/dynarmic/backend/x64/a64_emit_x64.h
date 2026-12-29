@@ -184,8 +184,8 @@ public:
 
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
-    // x86Sim: the entry of the thread's table for the guest PC in rax (A64JitState::dispatch), or on to miss
-    Xbyak::Address EmitDispatchProbe(Xbyak::Label& miss);
+    // x86Sim: the entry of the thread's table for the guest PC (A64JitState::dispatch); ne: it has another one there. Uses rcx
+    Xbyak::Address EmitDispatchProbe(const Xbyak::Reg64& pc);
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
     bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
     bool InlineDispatch(IR::LocationDescriptor location) const;
@@ -285,6 +285,10 @@ protected:
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_call_stack_miss = nullptr;
     const void* terminal_handler_br_check = nullptr;
+    // the same with the guest PC in the register of this number, and not stored
+    std::array<const void*, 16> call_stack_miss_from{}, br_check_from{};
+    bool EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it);
+    const IR::Inst* set_in_place = nullptr;  // the SetX that EmitInPlace did
     const void* terminal_handler_call_check = nullptr;
     std::optional<u64> x30_stored;  // the constant the block being emitted stored to x30 last
     const void* terminal_handler_fast_dispatch_hint = nullptr;
@@ -332,7 +336,7 @@ protected:
     std::optional<Xbyak::Reg64> pc_in_reg;
     bool guarded_link = false;  // the compare before that SetPC only set the flag
     bool OnlyBeforeCheckBit(const A64EmitContext& ctx, const IR::Inst* set_pc) const;
-    void LoadTerminalPC();
+    Xbyak::Reg64 TerminalPC();
     void StoreTerminalPC();
 
     // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
