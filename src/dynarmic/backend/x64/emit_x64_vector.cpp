@@ -312,7 +312,7 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
         const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
-        code.pextrd(dest, source, index);
+        index == 0 ? code.movd(dest, source) : code.pextrd(dest, source, index);
     } else {
         const Xbyak::Xmm source = ctx.reg_alloc.UseScratchXmm(args[0]);
         code.pshufd(source, source, index);
@@ -3763,7 +3763,6 @@ static void EmitVectorReduceMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
-    const Xbyak::Reg32 found = ctx.reg_alloc.ScratchGpr().cvt32();
     constexpr u32 sign = u32(1) << (esize - 1);
     const u32 flip = (max ? sign * 2 - 1 : 0) ^ (is_signed ? sign : 0);
     if (flip != 0) {
@@ -3776,11 +3775,10 @@ static void EmitVectorReduceMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst
         source = result;
     }
     code.vphminposuw(result, source);
-    code.vpextrw(found, result, 0);
+    code.vpand(result, result, code.Const(xword, 0xFFFF));  // without where it was
     if (flip != 0) {
-        code.xor_(found, flip);
+        code.vpxor(result, result, code.Const(xword, flip));
     }
-    code.vmovd(result, found);
     ctx.reg_alloc.DefineValue(inst, result);
     ctx.upper_zero.emplace_back(inst, 32);
 }
