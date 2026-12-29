@@ -176,7 +176,7 @@ SharedLabel ProcessNaN(BlockOfCode& code, EmitContext& ctx, Xbyak::Xmm a) {
 template<size_t fsize>
 void PostProcessNaN(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm tmp) {
     code.movaps(tmp, result);
-    FCODE(cmpunordp)(tmp, tmp);
+    FCODE(cmpunords)(tmp, tmp);  // (what is above it is not a number of this instruction)
     ICODE(psll)(tmp, int(fsize - 1));
     code.xorps(result, tmp);
 }
@@ -205,7 +205,7 @@ void PostProcessNaN(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm tmp) {
 // We assume that registers op1 and op2 are read-only. This function also trashes xmm0.
 // We allow for the case where op1 and result are the same register. We do not read from op1 once result is written to.
 template<size_t fsize>
-void EmitPostProcessNaNs(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm op1, Xbyak::Xmm op2, Xbyak::Reg64 tmp, Xbyak::Label end) {
+void EmitPostProcessNaNs(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm op1, Xbyak::Xmm op2, Xbyak::Reg64 tmp, const Xbyak::Label& end) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
     constexpr FPT exponent_mask = FP::FPInfo<FPT>::exponent_mask;
     constexpr FPT mantissa_msb = FP::FPInfo<FPT>::mantissa_msb;
@@ -298,59 +298,128 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
-template<size_t fsize, typename Function>
-void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+// Zeros above a scalar (EmitContext::upper_zero)
+template<size_t fsize>
+void ClearAbove(BlockOfCode& code, Xbyak::Xmm scalar) {
+    if constexpr (fsize == 64) {
+        code.movq(scalar, scalar);
+    } else {
+        code.insertps(scalar, scalar, 0b00001110);
+    }
+}
+
+// add, sub, mul and div of two scalars
+template<size_t fsize>
+struct ThreeOp {
+    using Vex = void (Xbyak::CodeGenerator::*)(const Xbyak::Xmm&, const Xbyak::Operand&, const Xbyak::Operand&);
+    using Legacy = void (Xbyak::CodeGenerator::*)(const Xbyak::Xmm&, const Xbyak::Operand&);
+    Vex vex;
+    Legacy legacy;
+
+    static ThreeOp Of(IR::Opcode op) {
+        using G = Xbyak::CodeGenerator;
+        switch (op) {
+        case IR::Opcode::FPAdd32: return {&G::vaddss, &G::addss};
+        case IR::Opcode::FPAdd64: return {&G::vaddsd, &G::addsd};
+        case IR::Opcode::FPSub32: return {&G::vsubss, &G::subss};
+        case IR::Opcode::FPSub64: return {&G::vsubsd, &G::subsd};
+        case IR::Opcode::FPMul32: return {&G::vmulss, &G::mulss};
+        case IR::Opcode::FPMul64: return {&G::vmulsd, &G::mulsd};
+        case IR::Opcode::FPDiv32: return {&G::vdivss, &G::divss};
+        case IR::Opcode::FPDiv64: return {&G::vdivsd, &G::divsd};
+        default: UNREACHABLE();
+        }
+    }
+};
+
+template<size_t fsize>
+struct ScalarStep {
+    typename ThreeOp<fsize>::Vex op;
+    Xbyak::Xmm result, op1, op2;
+    bool swapped;  // computed as op2, op1: another NaN if both are one
+};
+
+// The operation, after those that only compute its operands (A64EmitX64::FindComputedAtUse)
+template<size_t fsize>
+Xbyak::Xmm EmitScalarSteps(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, std::vector<ScalarStep<fsize>>& steps) {
+    const std::array<bool, 2> computed{ctx.ComputedAtUse(inst->GetArg(0)), ctx.ComputedAtUse(inst->GetArg(1))};
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst, computed[0] ? std::optional<size_t>{0} : std::nullopt, computed[1] ? std::optional<size_t>{1} : std::nullopt);
+    const auto hint = std::exchange(ctx.reg_alloc.result_hint, std::nullopt);
+    std::array<Xbyak::Xmm, 2> op;
+    for (const size_t i : {0, 1}) {
+        op[i] = computed[i] ? EmitScalarSteps<fsize>(code, ctx, inst->GetArg(i).GetInst(), steps) : ctx.reg_alloc.UseXmm(args[i]);
+    }
+    ctx.reg_alloc.result_hint = hint;
+    // what is above the result is the first operand's
+    const IR::Opcode opcode = inst->GetOpcode();
+    const bool commutes = opcode == IR::Opcode::FPAdd32 || opcode == IR::Opcode::FPAdd64 || opcode == IR::Opcode::FPMul32 || opcode == IR::Opcode::FPMul64;
+    const bool swapped = commutes && !ctx.IsUpperZero(inst->GetArg(0), fsize) && ctx.IsUpperZero(inst->GetArg(1), fsize);
+    if (swapped || ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+        ctx.upper_zero.emplace_back(inst, fsize);
+    }
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const auto vex = ThreeOp<fsize>::Of(opcode).vex;
+    (code.*vex)(result, op[swapped], op[!swapped]);
+    steps.push_back({vex, result, op[0], op[1], swapped});
+    return result;
+}
+
+// x86 makes other NaNs than ARM. A NaN that one of several steps makes or gets is in the last one's result too, so that is the one
+// that is tested; then each is done again with what ARM does about it.
+template<size_t fsize>
+void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    if (ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
-        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
-        const Xbyak::Xmm operand = ctx.reg_alloc.UseScratchXmm(args[1]);
-
-        if constexpr (std::is_member_function_pointer_v<Function>) {
-            (code.*fn)(result, operand);
-        } else {
-            fn(result, operand);
-        }
-
-        if (!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
-            ForceToDefaultNaN<fsize>(code, result);
-        }
-
-        ctx.reg_alloc.DefineValue(inst, result);
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
         return;
     }
-
-    const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(args[0]);
-    const Xbyak::Xmm op2 = ctx.reg_alloc.UseXmm(args[1]);
-    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
-    const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
-
-    SharedLabel end = GenSharedLabel(), nan = GenSharedLabel();
-
-    code.movaps(result, op1);
-    if constexpr (std::is_member_function_pointer_v<Function>) {
-        (code.*fn)(result, op2);
+    std::vector<ScalarStep<fsize>> steps;
+    Xbyak::Xmm result;
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        result = EmitScalarSteps<fsize>(code, ctx, inst, steps);
     } else {
-        fn(result, op2);
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(args[0]), op2 = ctx.reg_alloc.UseXmm(args[1]);
+        result = ctx.reg_alloc.ScratchXmm();
+        code.movaps(result, op1);
+        (code.*ThreeOp<fsize>::Of(inst->GetOpcode()).legacy)(result, op2);
+        steps.push_back({nullptr, result, op1, op2, false});
     }
-    FCODE(ucomis)(result, result);
-    code.jp(*nan, code.T_NEAR);
-    code.L(*end);
 
-    ctx.deferred_emits.emplace_back([=, &code] {
-        Xbyak::Label op_are_nans;
+    if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        // Do nothing
+    } else if (ctx.FPCR().DN()) {
+        ForceToDefaultNaN<fsize>(code, result);
+    } else {
+        SharedLabel end = GenSharedLabel(), nan = GenSharedLabel();
+        FCODE(ucomis)(result, result);
+        code.jp(*nan, code.T_NEAR);
+        code.L(*end);
 
-        code.L(*nan);
-        FCODE(ucomis)(op1, op2);
-        code.jp(op_are_nans);
-        // Here we must return a positive NaN, because the indefinite value on x86 is a negative NaN!
-        code.movaps(result, code.Const(xword, FP::FPInfo<FPT>::DefaultNaN()));
-        code.jmp(*end, code.T_NEAR);
-        code.L(op_are_nans);
-        EmitPostProcessNaNs<fsize>(code, result, op1, op2, tmp, *end);
-    });
+        ctx.deferred_emits.emplace_back([=, steps = std::move(steps), &code] {
+            code.L(*nan);
+            code.push(rax);  // rarely run: no register is kept for it
+            for (const auto& step : steps) {
+                Xbyak::Label op_are_nans, done;
+                if (steps.size() > 1 || step.swapped) {
+                    (code.*step.op)(step.result, step.op1, step.op2);
+                    FCODE(ucomis)(step.result, step.result);
+                    code.jnp(done, code.T_NEAR);
+                }
+                FCODE(ucomis)(step.op1, step.op2);
+                code.jp(op_are_nans);
+                // Here we must return a positive NaN, because the indefinite value on x86 is a negative NaN!
+                code.movaps(step.result, code.Const(xword, FP::FPInfo<FPT>::DefaultNaN()));
+                code.jmp(done, code.T_NEAR);
+                code.L(op_are_nans);
+                EmitPostProcessNaNs<fsize>(code, step.result, step.op1, step.op2, rax, done);
+                code.L(done);
+            }
+            code.pop(rax);
+            ClearAbove<fsize>(code, result);  // it may be the second operand's
+            code.jmp(*end, code.T_NEAR);
+        });
+    }
 
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -363,9 +432,17 @@ void FPAbs(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     constexpr FPT non_sign_mask = FP::FPInfo<FPT>::sign_mask - FPT(1u);
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
     const Xbyak::Address mask = code.Const(xword, non_sign_mask);
+    ctx.upper_zero.emplace_back(inst, fsize);  // the mask has zeros there
 
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.vandps(result, operand, mask);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
     code.andps(result, mask);
 
     ctx.reg_alloc.DefineValue(inst, result);
@@ -389,9 +466,19 @@ void FPNeg(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     constexpr FPT sign_mask = FP::FPInfo<FPT>::sign_mask;
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
     const Xbyak::Address mask = code.Const(xword, u64(sign_mask));
+    if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+        ctx.upper_zero.emplace_back(inst, fsize);
+    }
 
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.vxorps(result, operand, mask);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
     code.xorps(result, mask);
 
     ctx.reg_alloc.DefineValue(inst, result);
@@ -410,19 +497,19 @@ void EmitX64::EmitFPNeg64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPAdd32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::addss);
+    FPThreeOp<32>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPAdd64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::addsd);
+    FPThreeOp<64>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPDiv32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::divss);
+    FPThreeOp<32>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPDiv64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::divsd);
+    FPThreeOp<64>(code, ctx, inst);
 }
 
 template<size_t fsize, bool is_max>
@@ -618,11 +705,11 @@ void EmitX64::EmitFPMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPMul32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::mulss);
+    FPThreeOp<32>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPMul64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::mulsd);
+    FPThreeOp<64>(code, ctx, inst);
 }
 
 template<size_t fsize, bool negate_product>
@@ -662,6 +749,9 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
             const Xbyak::Xmm operand3 = ctx.reg_alloc.UseXmm(args[2]);
             const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
 
+            if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+                ctx.upper_zero.emplace_back(inst, fsize);
+            }
             code.movaps(result, operand1);
             if constexpr (negate_product) {
                 FCODE(vfnmadd231s)(result, operand2, operand3);
@@ -692,7 +782,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
             ctx.deferred_emits.emplace_back([=, &code, &ctx] {
                 code.L(*fallback);
 
-                Xbyak::Label nan;
+                Xbyak::Label nan, clean;
 
                 if (needs_rounding_correction && needs_nan_correction) {
                     code.jp(nan, code.T_NEAR);
@@ -722,7 +812,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     code.movq(result, code.ABI_RETURN);
                     ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                     code.add(rsp, 8);
-                    code.jmp(*end);
+                    code.jmp(clean, code.T_NEAR);
                 }
 
                 if (needs_nan_correction) {
@@ -745,11 +835,11 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     code.jz(op1_snan);
                     FCODE(vmuls)(xmm0, operand2, operand3);  // check if {op2, op3} are {inf, zero}/{zero, inf}
                     FCODE(ucomis)(xmm0, xmm0);
-                    code.jnp(*end);
+                    code.jnp(clean, code.T_NEAR);
 
                     code.L(indeterminate);
                     code.vmovaps(result, code.Const(xword, FP::FPInfo<FPT>::DefaultNaN()));
-                    code.jmp(*end);
+                    code.jmp(clean, code.T_NEAR);
 
                     code.L(has_nan);
 
@@ -760,7 +850,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     code.jnz(op1_done);
                     code.L(op1_snan);
                     code.vorps(result, operand1, xmm0);
-                    code.jmp(*end);
+                    code.jmp(clean, code.T_NEAR);
                     code.L(op1_done);
 
                     FCODE(ucomis)(operand2, operand2);
@@ -771,7 +861,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     if constexpr (negate_product) {
                         code.xorps(result, code.Const(xword, FP::FPInfo<FPT>::sign_mask));
                     }
-                    code.jmp(*end);
+                    code.jmp(clean, code.T_NEAR);
                     code.L(op2_done);
 
                     FCODE(ucomis)(operand3, operand3);
@@ -779,21 +869,24 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     code.ptest(operand3, xmm0);
                     code.jnz(op3_done);
                     code.vorps(result, operand3, xmm0);
-                    code.jmp(*end);
+                    code.jmp(clean, code.T_NEAR);
                     code.L(op3_done);
 
                     // at this point, all SNaNs have been handled
                     // if op1 was not a QNaN and op2 is, negate the result
                     if constexpr (negate_product) {
                         FCODE(ucomis)(operand1, operand1);
-                        code.jp(*end);
+                        code.jp(clean, code.T_NEAR);
                         FCODE(ucomis)(operand2, operand2);
-                        code.jnp(*end);
+                        code.jnp(clean, code.T_NEAR);
                         code.xorps(result, code.Const(xword, FP::FPInfo<FPT>::sign_mask));
                     }
 
-                    code.jmp(*end);
+                    code.jmp(clean, code.T_NEAR);
                 }
+                code.L(clean);
+                ClearAbove<fsize>(code, result);
+                code.jmp(*end, code.T_NEAR);
             });
 
             ctx.reg_alloc.DefineValue(inst, result);
@@ -1417,20 +1510,47 @@ void EmitX64::EmitFPRSqrtStepFused64(EmitContext& ctx, IR::Inst* inst) {
     EmitFPRSqrtStepFused<64>(code, ctx, inst);
 }
 
+template<size_t fsize>
+static void EmitFPSqrt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    if (!code.HasHostFeature(HostFeature::AVX) || ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        FPTwoOp<fsize>(code, ctx, inst, fsize == 32 ? &Xbyak::CodeGenerator::sqrtss : &Xbyak::CodeGenerator::sqrtsd);
+        return;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+        ctx.upper_zero.emplace_back(inst, fsize);
+    }
+    const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    SharedLabel end = GenSharedLabel(), nan = GenSharedLabel();
+    FCODE(vsqrts)(result, operand, operand);
+    FCODE(ucomis)(result, result);
+    code.jp(*nan, code.T_NEAR);
+    code.L(*end);
+    ctx.deferred_emits.emplace_back([=, &code] {
+        code.L(*nan);
+        FCODE(ucomis)(operand, operand);
+        code.jp(*end, code.T_NEAR);  // of a NaN both make that one, quiet
+        code.movaps(result, code.Const(xword, FP::FPInfo<mcl::unsigned_integer_of_size<fsize>>::DefaultNaN()));
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
 void EmitX64::EmitFPSqrt32(EmitContext& ctx, IR::Inst* inst) {
-    FPTwoOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::sqrtss);
+    EmitFPSqrt<32>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPSqrt64(EmitContext& ctx, IR::Inst* inst) {
-    FPTwoOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::sqrtsd);
+    EmitFPSqrt<64>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPSub32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::subss);
+    FPThreeOp<32>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPSub64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd);
+    FPThreeOp<64>(code, ctx, inst);
 }
 
 static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
@@ -1452,7 +1572,7 @@ static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
     //   2       0110     0100000100000000 = 0x4100
     //   3       0011     0000000100000001 = 0x0101
 
-    code.mov(nzcv, 0x0101'4100'8000'0100);
+    code.mov(nzcv, code.GetJitStateInfo().nzcv_has_borrow ? 0x0001'4000'8100'0000 : 0x0101'4100'8000'0100);
     code.sete(cl);
     code.rcl(cl, 5);  // cl = ZF:CF:0000
     code.shr(nzcv, cl);

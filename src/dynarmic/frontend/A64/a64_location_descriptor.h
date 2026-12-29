@@ -6,6 +6,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <tuple>
 
@@ -32,20 +33,37 @@ public:
     static constexpr size_t single_stepping_bit = 57;
     static_assert((pc_mask & (u64(fpcr_mask) << fpcr_shift) & (u64(1) << single_stepping_bit)) == 0);
 
+    /// x86Sim: a block of a loop that has other guest registers in host registers than the rest (LoopHead). The bits of the PC from
+    /// loop_shift on are its distance from the loop's head then, in instructions, and one more.
+    static constexpr size_t loop_bit = 58;
+    static constexpr size_t loop_shift = 47;
+    static_assert(((u64(fpcr_mask) << fpcr_shift) >> loop_bit & 1) == 0);
+
     LocationDescriptor(u64 pc, FP::FPCR fpcr, bool single_stepping = false)
             : pc(pc & pc_mask), fpcr(fpcr.Value() & fpcr_mask), single_stepping(single_stepping) {}
 
     explicit LocationDescriptor(const IR::LocationDescriptor& o)
-            : pc(o.Value() & pc_mask)
+            : pc(PCBits(o.Value()))
             , fpcr((o.Value() >> fpcr_shift) & fpcr_mask)
-            , single_stepping(mcl::bit::get_bit<single_stepping_bit>(o.Value())) {}
+            , single_stepping(mcl::bit::get_bit<single_stepping_bit>(o.Value()))
+            , loop(mcl::bit::get_bit<loop_bit>(o.Value()) ? static_cast<u16>((o.Value() & pc_mask) >> loop_shift) : 0) {}
+
+    static constexpr u64 PCBits(u64 descriptor) { return descriptor & (descriptor >> loop_bit & 1 ? mcl::bit::ones<u64>(loop_shift) : pc_mask); }
 
     u64 PC() const { return mcl::bit::sign_extend<pc_bit_count>(pc); }
     FP::FPCR FPCR() const { return fpcr; }
     bool SingleStepping() const { return single_stepping; }
+    std::optional<u64> LoopHead() const { return loop ? std::optional{pc - u64(loop - 1) * 4} : std::nullopt; }
+    static constexpr u64 max_loop_distance = 510;
+    /// head: of a loop below 2^47 that this is in, up to max_loop_distance instructions behind it
+    LocationDescriptor InLoop(u64 head) const {
+        LocationDescriptor l = *this;
+        l.loop = static_cast<u16>((pc - head) / 4 + 1);
+        return l;
+    }
 
     bool operator==(const LocationDescriptor& o) const {
-        return std::tie(pc, fpcr, single_stepping) == std::tie(o.pc, o.fpcr, o.single_stepping);
+        return std::tie(pc, fpcr, single_stepping, loop) == std::tie(o.pc, o.fpcr, o.single_stepping, o.loop);
     }
 
     bool operator!=(const LocationDescriptor& o) const {
@@ -69,7 +87,8 @@ public:
         // This calculation has to match up with EmitTerminalPopRSBHint
         const u64 fpcr_u64 = static_cast<u64>(fpcr.Value()) << fpcr_shift;
         const u64 single_stepping_u64 = static_cast<u64>(single_stepping) << single_stepping_bit;
-        return pc | fpcr_u64 | single_stepping_u64;
+        const u64 loop_u64 = loop ? u64(1) << loop_bit | u64(loop) << loop_shift : 0;
+        return pc | fpcr_u64 | single_stepping_u64 | loop_u64;
     }
 
     operator IR::LocationDescriptor() const {
@@ -80,6 +99,7 @@ private:
     u64 pc;         ///< Current program counter value.
     FP::FPCR fpcr;  ///< Floating point control register.
     bool single_stepping;
+    u16 loop = 0;
 };
 
 /**

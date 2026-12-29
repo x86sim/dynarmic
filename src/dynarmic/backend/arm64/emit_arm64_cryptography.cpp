@@ -121,6 +121,16 @@ void EmitIR<IR::Opcode::SM4AccessSubstitutionBox>(oaknut::CodeGenerator& code, E
 }
 
 template<>
+void EmitIR<IR::Opcode::SHA1Hash>(oaknut::CodeGenerator&, EmitContext&, IR::Inst*) {
+    ASSERT_FALSE("Unimplemented");  // (TranslationOptions::sha1_instructions)
+}
+
+template<>
+void EmitIR<IR::Opcode::SHA1MessageSchedule1>(oaknut::CodeGenerator&, EmitContext&, IR::Inst*) {
+    ASSERT_FALSE("Unimplemented");  // (TranslationOptions::sha1_instructions)
+}
+
+template<>
 void EmitIR<IR::Opcode::SHA256Hash>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool part1 = args[3].GetImmediateU1();

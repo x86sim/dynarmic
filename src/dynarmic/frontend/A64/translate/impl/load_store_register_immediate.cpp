@@ -35,6 +35,7 @@ static bool LoadStoreRegisterImmediate(TranslatorVisitor& v, bool wback, bool po
 
     // TODO: Check SP alignment
     IR::U64 address = Rn == Reg::SP ? IR::U64(v.SP(64)) : IR::U64(v.X(64, Rn));
+    const IR::U64 base = address;
     if (!postindex) {
         address = v.ir.Add(address, v.ir.Imm64(offset));
     }
@@ -61,9 +62,7 @@ static bool LoadStoreRegisterImmediate(TranslatorVisitor& v, bool wback, bool po
     }
 
     if (wback) {
-        if (postindex) {
-            address = v.ir.Add(address, v.ir.Imm64(offset));
-        }
+        address = v.ir.Add(base, v.ir.Imm64(offset));
 
         if (Rn == Reg::SP) {
             v.SP(64, address);
@@ -135,6 +134,7 @@ static bool LoadStoreSIMD(TranslatorVisitor& v, bool wback, bool postindex, size
         address = v.X(64, Rn);
     }
 
+    const IR::U64 base = address;
     if (!postindex) {
         address = v.ir.Add(address, v.ir.Imm64(offset));
     }
@@ -163,9 +163,7 @@ static bool LoadStoreSIMD(TranslatorVisitor& v, bool wback, bool postindex, size
     }
 
     if (wback) {
-        if (postindex) {
-            address = v.ir.Add(address, v.ir.Imm64(offset));
-        }
+        address = v.ir.Add(base, v.ir.Imm64(offset));
 
         if (Rn == Reg::SP) {
             v.SP(64, address);

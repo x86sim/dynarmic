@@ -34,17 +34,30 @@ void A64GetSetElimination(IR::Block& block) {
         TrackingType tracking_type;
         bool set_instruction_present = false;
         Iterator last_set_instruction;
+        // A write of a constant that is still pending but for the load `before`: a fault of that one is all that could show it
+        Iterator constant_set{};
+        const IR::Inst* before = nullptr;
+        unsigned last_read = 0;  // the name of the last instruction that reads the register
     };
+    unsigned last_access = 0;  // ... and of the last guest load or store
     std::array<RegisterInfo, 31> reg_info;
     std::array<RegisterInfo, 32> vec_info;
     RegisterInfo sp_info;
     RegisterInfo nzcv_info;
 
-    const auto do_set = [&block](RegisterInfo& info, IR::Value value, Iterator set_inst, TrackingType tracking_type) {
+    const auto do_set = [&](RegisterInfo& info, IR::Value value, Iterator set_inst, TrackingType tracking_type) {
         if (info.set_instruction_present) {
+            const bool x = &info >= reg_info.data() && &info < reg_info.data() + reg_info.size(), v = &info >= vec_info.data() && &info < vec_info.data() + vec_info.size();
+            if (const IR::Value old = info.register_value; (x || v) && !old.IsImmediate() && old.GetInst()->GetName() > info.last_read && old.GetInst()->GetName() >= last_access) {
+                old.GetInst()->SetHome(static_cast<std::uint8_t>(x ? &info - reg_info.data() : 32 + (&info - vec_info.data())));
+            }
             info.last_set_instruction->Invalidate();
             block.Instructions().erase(info.last_set_instruction);
+        } else if (info.before && !value.IsImmediate() && value.GetInst() == info.before) {
+            info.constant_set->Invalidate();
+            block.Instructions().erase(info.constant_set);
         }
+        info.before = nullptr;
 
         info.register_value = value;
         info.tracking_type = tracking_type;
@@ -60,6 +73,7 @@ void A64GetSetElimination(IR::Block& block) {
     const auto do_get = [&ir](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
         const auto do_nothing = [&] {
             info = {};
+            info.last_read = get_inst->GetName();
             info.register_value = IR::Value(&*get_inst);
             info.tracking_type = tracking_type;
         };
@@ -95,7 +109,15 @@ void A64GetSetElimination(IR::Block& block) {
         // write before the access stays, as before a side exit. A dropped one left e.g. sp of the caller with fp of the
         // new frame (a prologue's sub sp, later replaced by the epilogue's add), and the managed unwinder lost the frame.
         if (inst->IsMemoryReadOrWrite()) {
-            for (auto& r : reg_info) r.set_instruction_present = false;
+            last_access = inst->GetName();
+            for (auto& r : reg_info) {
+                r.before = nullptr;
+                if (r.set_instruction_present && (inst->GetOpcode() == IR::Opcode::A64ReadMemory64 || inst->GetOpcode() == IR::Opcode::A64ReadMemory32) && r.last_set_instruction->GetArg(1).IsImmediate()) {
+                    r.constant_set = r.last_set_instruction;
+                    r.before = &*inst;
+                }
+                r.set_instruction_present = false;
+            }
             for (auto& r : vec_info) r.set_instruction_present = false;
             sp_info.set_instruction_present = false;
             nzcv_info.set_instruction_present = false;
@@ -176,10 +198,14 @@ void A64GetSetElimination(IR::Block& block) {
             // x86Sim: a side exit leaves for another block, which reads the guest state from the JIT state: every
             // write before it stays (a later write to the same register no longer replaces it). The values are still
             // known to the instructions after it (the exit not taken).
-            for (auto& r : reg_info) r.set_instruction_present = false;
+            for (auto& r : reg_info) {
+                r.set_instruction_present = false;
+                r.before = nullptr;
+            }
             for (auto& r : vec_info) r.set_instruction_present = false;
             sp_info.set_instruction_present = false;
             nzcv_info.set_instruction_present = false;
+            last_access = inst->GetName();
             break;
         }
         default: {
@@ -187,6 +213,7 @@ void A64GetSetElimination(IR::Block& block) {
                 nzcv_info = {};
             }
             if (inst->ReadsFromCoreRegister() || inst->WritesToCoreRegister()) {
+                last_access = inst->GetName();
                 reg_info = {};
                 vec_info = {};
                 sp_info = {};

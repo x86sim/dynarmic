@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <algorithm>
+#include <vector>
 #include <optional>
 
 #include <mcl/assert.hpp>
@@ -75,7 +77,11 @@ bool FoldCommutative(IR::Inst& inst, bool is_32_bit, ImmFn imm_fn) {
     return true;
 }
 
-void FoldAdd(IR::Inst& inst, bool is_32_bit) {
+// x86Sim: the values that guest registers were set to so far in the block. They stay in host registers, and what is added to one is not
+// added to what it was made of, which would have to be kept for that.
+using SetValues = std::vector<const IR::Inst*>;
+
+void FoldAdd(IR::Inst& inst, bool is_32_bit, const SetValues& set) {
     const auto lhs = inst.GetArg(0);
     const auto rhs = inst.GetArg(1);
     const auto carry = inst.GetArg(2);
@@ -84,7 +90,7 @@ void FoldAdd(IR::Inst& inst, bool is_32_bit) {
         // Normalize
         inst.SetArg(0, rhs);
         inst.SetArg(1, lhs);
-        FoldAdd(inst, is_32_bit);
+        FoldAdd(inst, is_32_bit, set);
         return;
     }
 
@@ -94,7 +100,7 @@ void FoldAdd(IR::Inst& inst, bool is_32_bit) {
 
     if (!lhs.IsImmediate() && rhs.IsImmediate()) {
         const IR::Inst* lhs_inst = lhs.GetInstRecursive();
-        if (lhs_inst->GetOpcode() == inst.GetOpcode() && lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate()) {
+        if (lhs_inst->GetOpcode() == inst.GetOpcode() && lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate() && std::find(set.begin(), set.end(), lhs_inst) == set.end()) {
             const u64 combined = rhs.GetImmediateAsU64() + lhs_inst->GetArg(1).GetImmediateAsU64() + lhs_inst->GetArg(2).GetU1();
             if (combined == 0) {
                 inst.ReplaceUsesWith(lhs_inst->GetArg(0));
@@ -379,8 +385,15 @@ void FoldZeroExtendXToLong(IR::Inst& inst) {
 }  // Anonymous namespace
 
 void ConstantPropagation(IR::Block& block) {
+    SetValues set;
     for (auto& inst : block) {
         const auto opcode = inst.GetOpcode();
+        if (opcode == Op::A64SetX || opcode == Op::A64SetSP) {
+            if (const IR::Value v = inst.GetArg(opcode == Op::A64SetX ? 1 : 0); !v.IsImmediate()) {
+                set.push_back(v.GetInstRecursive());
+            }
+            continue;
+        }
         // x86Sim: folding an op that has pseudo-ops (GetNZCVFromOp of ANDS/ADDS/... with an identity operand, e.g.
         // "ands x0, x1, #-1") left GetNZCVFromOp on a value that can't provide flags (assert in IdentityRemovalPass)
         if (inst.HasAssociatedPseudoOperation()) {
@@ -495,11 +508,20 @@ void ConstantPropagation(IR::Block& block) {
             break;
         case Op::Add32:
         case Op::Add64:
-            FoldAdd(inst, opcode == Op::Add32);
+            FoldAdd(inst, opcode == Op::Add32, set);
             break;
         case Op::Sub32:
         case Op::Sub64:
             FoldSub(inst, opcode == Op::Sub32);
+            // x86Sim: a - constant is a + -constant, for all that is known of additions
+            if (inst.GetOpcode() == opcode && !inst.GetArg(0).IsImmediate() && inst.GetArg(1).IsImmediate() && inst.GetArg(2).IsImmediate() && inst.GetArg(2).GetU1()) {
+                IR::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&inst);
+                const u64 negative = u64(0) - inst.GetArg(1).GetImmediateAsU64();
+                const IR::U32U64 sum = opcode == Op::Sub32 ? IR::U32U64{ir.Add(IR::U32{inst.GetArg(0)}, ir.Imm32(static_cast<u32>(negative)))} : IR::U32U64{ir.Add(IR::U64{inst.GetArg(0)}, ir.Imm64(negative))};
+                FoldAdd(*sum.GetInst(), opcode == Op::Sub32, set);
+                inst.ReplaceUsesWith(sum);
+            }
             break;
         case Op::Mul32:
         case Op::Mul64:
@@ -542,6 +564,29 @@ void ConstantPropagation(IR::Block& block) {
         case Op::ZeroExtendHalfToWord:
             FoldZeroExtendXToWord(inst);
             break;
+        case Op::VectorGetElement32:
+        case Op::VectorGetElement64: {  // x86Sim: of a scalar that was extended to a vector: the scalar
+            const IR::Value vector = inst.GetArg(0);
+            if (vector.IsImmediate() || inst.GetArg(1).GetU8() != 0) {
+                break;
+            }
+            const IR::Inst* v = vector.GetInst();
+            while (v->GetOpcode() == Op::Identity && !v->GetArg(0).IsImmediate()) {
+                v = v->GetArg(0).GetInst();
+            }
+            if (v->GetOpcode() != Op::ZeroExtendLongToQuad) {
+                break;
+            }
+            IR::Value scalar = v->GetArg(0);
+            if (opcode == Op::VectorGetElement32) {
+                if (scalar.IsImmediate() || scalar.GetInst()->GetOpcode() != Op::ZeroExtendWordToLong) {
+                    break;
+                }
+                scalar = scalar.GetInst()->GetArg(0);
+            }
+            inst.ReplaceUsesWith(scalar);
+            break;
+        }
         case Op::ZeroExtendByteToLong:
         case Op::ZeroExtendHalfToLong:
         case Op::ZeroExtendWordToLong:

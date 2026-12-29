@@ -365,8 +365,13 @@ bool TranslatorVisitor::FCVTL(bool Q, bool sz, Vec Vn, Vec Vd) {
     const size_t datasize = 64;
     const size_t num_elements = datasize / esize;
 
-    const IR::U128 part = Vpart(64, Vn, Q);
     const auto rounding_mode = ir.current_location->FPCR().RMode();
+    if (!sz) {
+        const IR::U128 operand = V(128, Vn);
+        V(128, Vd, ir.FPVectorFromHalf(32, Q ? ir.VectorInterleaveUpper(64, operand, operand) : operand, rounding_mode));
+        return true;
+    }
+    const IR::U128 part = Vpart(64, Vn, Q);
     IR::U128 result = ir.ZeroVector();
 
     for (size_t i = 0; i < num_elements; i++) {

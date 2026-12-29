@@ -49,6 +49,7 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     const size_t datasize = 8 << scale;
     const u64 offset = imm7.SignExtend<u64>() << scale;
 
+    const IR::U64 base = address;
     if (!postindex) {
         address = ir.Add(address, ir.Imm64(offset));
     }
@@ -87,14 +88,16 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
         }
         // x86Sim: high half first. STP stores low then high, so with x86's order of memory accesses a new high half never
         // comes with an old low one (split_pairs: at least Objective-C's method cache is right)
+        // It is in its register before the other access, which may fault, unless the instruction needs that register to start again.
+        const auto set = [&](Reg reg, const IR::U32U64& data) { signed_ ? X(64, reg, SignExtend(data, 64)) : X(datasize, reg, data); };
         const IR::U32U64 data2 = Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL);
+        if (Rt2 != Rn) {
+            set(Rt2, data2);
+        }
         const IR::U32U64 data1 = Mem(address, dbytes, IR::AccType::NORMAL);
-        if (signed_) {
-            X(64, Rt, SignExtend(data1, 64));
-            X(64, Rt2, SignExtend(data2, 64));
-        } else {
-            X(datasize, Rt, data1);
-            X(datasize, Rt2, data2);
+        set(Rt, data1);
+        if (Rt2 == Rn) {
+            set(Rt2, data2);
         }
         break;
     }
@@ -103,9 +106,7 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     }
 
     if (wback) {
-        if (postindex) {
-            address = ir.Add(address, ir.Imm64(offset));
-        }
+        address = ir.Add(base, ir.Imm64(offset));
 
         if (Rn == Reg::SP) {
             SP(64, address);
@@ -141,6 +142,7 @@ bool TranslatorVisitor::STP_LDP_fpsimd(Imm<2> opc, bool not_postindex, bool wbac
     const u64 offset = imm7.SignExtend<u64>() << scale;
     const size_t dbytes = datasize / 8;
 
+    const IR::U64 base = address;
     if (!postindex) {
         address = ir.Add(address, ir.Imm64(offset));
     }
@@ -173,9 +175,7 @@ bool TranslatorVisitor::STP_LDP_fpsimd(Imm<2> opc, bool not_postindex, bool wbac
     }
 
     if (wback) {
-        if (postindex) {
-            address = ir.Add(address, ir.Imm64(offset));
-        }
+        address = ir.Add(base, ir.Imm64(offset));
 
         if (Rn == Reg::SP) {
             SP(64, address);

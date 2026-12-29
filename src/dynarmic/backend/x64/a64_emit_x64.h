@@ -5,9 +5,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 
 #include <array>
+#include <bitset>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -15,12 +17,15 @@
 #include <tuple>
 #include <vector>
 
-#include <boost/container/flat_map.hpp>
+#include <mcl/bit_cast.hpp>
 
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
+#include "dynarmic/backend/x64/a64_loop_map.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/emit_x64_memory_constants.h"
 #include "dynarmic/backend/x64/fastmem_table.h"
+#include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
@@ -42,8 +47,6 @@ inline Xbyak::RegExp FastmemBase(const A64::UserConfig& conf, Xbyak::Reg64 vaddr
 }
 
 
-class RegAlloc;
-
 struct A64EmitContext final : public EmitContext {
     A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block);
 
@@ -60,6 +63,32 @@ struct A64EmitContext final : public EmitContext {
     bool has_host_call = false;
     /// x86Sim RAM 3: unchecked fastmem, but this block's accesses faulted often: emit the inline check here.
     bool checked_memory = false;
+    /// Two loads or stores of registers side by side in the JitState, done as one move of 16 bytes at the first of them
+    /// (A64EmitX64::FindPairMoves). low: the guest register of the lower number, swapped: it is at the higher address
+    struct PairMove {
+        const IR::Inst *first, *second;
+        const IR::Inst* set[2];
+        size_t low, first_reg;
+        bool swapped;
+        s32 disp;
+        bool done = false;
+    };
+    /// A64EmitX64::EmitSplitRead: the read, its halves, and the guest registers they go to
+    struct SplitRead {
+        const IR::Inst* read;
+        std::array<IR::Inst*, 2> half;
+        std::array<std::optional<int>, 2> guest;
+    };
+    std::vector<SplitRead> split_reads;
+    std::vector<PairMove> pair_moves;
+    PairMove* PairMoveOf(const IR::Inst* i) {
+        for (auto& p : pair_moves) {
+            if (p.first == i || p.second == i || p.set[0] == i || p.set[1] == i) {
+                return &p;
+            }
+        }
+        return nullptr;
+    }
 };
 
 class A64EmitX64 final : public EmitX64 {
@@ -71,7 +100,16 @@ public:
      * Emit host machine code for a basic block with intermediate representation `block`.
      * @note block is modified.
      */
-    BlockDescriptor Emit(IR::Block& block);
+    BlockDescriptor Emit(IR::Block& block) { return Emit(block, nullptr); }
+    /// map: of the loop that the block is one of (LocationDescriptor::LoopHead), or goes into
+    BlockDescriptor Emit(IR::Block& block, const LoopMap* map);
+    bool HasLoopMaps() const;
+    /// Whether the loop that starts there may have a map of its own: not after accesses in it faulted often
+    bool MayHaveLoopMap(u64 head) const { return !plain_loops.count(head); }
+    /// Puts what the code at rip has of the guest's registers into the state, if that is in a loop with a map of its own
+    bool LoadLoopRegisters(A64JitState& state, u64 rip, const std::array<u64, 16>& host, const void* xmm);
+    /// A64JitState::store_pinned, load_pinned
+    std::array<const void*, 2> pinned_routines{};
 
     /// x86Sim: emit a hand-written x86 objc_msgSend cache probe for conf.inline_objc_*.
     BlockDescriptor EmitInlineObjCMsgSend(IR::LocationDescriptor descriptor);
@@ -115,6 +153,7 @@ public:
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
+    void AddRestOfLoops(tsl::robin_set<IR::LocationDescriptor>& locations) const;
 
     /// x86Sim Speed 8 (shared translations): GetBlock's FastDispatch probe (one atomic 16-byte read of the entry the
     /// dispatcher would use) and fill (only with the shared mutex held).
@@ -159,8 +198,8 @@ public:
 
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
-    // x86Sim: the entry of the thread's table for the guest PC in rax (A64JitState::dispatch), or on to miss
-    Xbyak::Address EmitDispatchProbe(Xbyak::Label& miss);
+    // x86Sim: the entry of the thread's table for the guest PC (A64JitState::dispatch); ne: it has another one there. Uses rcx
+    Xbyak::Address EmitDispatchProbe(const Xbyak::Reg64& pc);
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
     bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
     bool InlineDispatch(IR::LocationDescriptor location) const;
@@ -194,12 +233,79 @@ protected:
     void ClearFastDispatchTable();
     std::vector<A64JitState*> threads;  // under shared_mutex
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs)
+    // What the code being emitted has there: UserConfig::pinned_regs, or in a loop with a map of its own that one's
+    A64::PinnedRegisters pins = conf.pinned_regs;
+    struct Registers {
+        std::vector<HostLoc> gprs, xmms;  // free ones
+        std::vector<RegAlloc::Pinned> pinned;
+        u32 pinned_guest_regs = 0;
+    };
+    Registers RegistersFor(const LoopMap* map) const;
+    const Registers registers_outside = RegistersFor(nullptr);
+    std::vector<HostLocInfo> locations;
+    // ... that map: of the block being emitted, or that it goes into. While `pins` are the loop's, so are the XMM registers
+    const LoopMap* loop = nullptr;
+    bool in_loop = false;
+    std::optional<Xbyak::Xmm> PinnedVec(A64::Vec vec) const {
+        for (int i = 0; in_loop && i < 16; i++) {
+            if (loop->v[static_cast<size_t>(i)] == static_cast<int>(vec)) {
+                return Xbyak::Xmm{i};
+            }
+        }
+        return std::nullopt;
+    }
+    std::array<size_t, 32> zeros_from{};  // of those: from which bit on they are known to have zeros
+    bool GetVec(A64EmitContext& ctx, IR::Inst* inst, A64::Vec vec);
+    bool SetVec(A64EmitContext& ctx, IR::Inst* inst, RegAlloc::ArgumentInfo& args);
+    std::optional<HostLoc> VecHint(IR::Block& block, IR::Block::iterator it) const;
+    void EmitEnterLoop();
+    void EmitLeaveLoop();
+    // Emits what is outside of the loop
+    template<typename F>
+    void Outside(F&& f) {
+        const bool was = std::exchange(in_loop, false);
+        const A64::PinnedRegisters had = std::exchange(pins, conf.pinned_regs);
+        f();
+        in_loop = was;
+        pins = had;
+    }
+    // ... after the loop was left: for a terminal that goes nowhere within it
+    template<typename F>
+    bool LeavesLoop(F&& f) {
+        if (!in_loop) {
+            return false;
+        }
+        EmitLeaveLoop();
+        Outside(f);
+        return true;
+    }
+    // Code of the block behind its end: ways out of a loop with a map of its own, and those that store the flags
+    std::vector<std::function<void()>> exits;
+    // The block ends in an If on the host flags, which have not been stored: on the way to then_, to else_ they have to be
+    std::array<bool, 2> store_flags_to{};
+    void EmitStoreFlags(HostFlags kind);
+    const void* pinned_routines_done = nullptr;
+    void GenPinnedRoutines();
+    void EmitLoopRoutines();
+    // From the end of a block of such a loop: the length of its two routines, and an int3
+    static constexpr size_t kLoopTrailer = 5;
+    std::array<const void*, 2> LoopRoutines(u64 rip);
+    std::map<u64, u32> loop_code;  // start and size of the blocks of such loops, those that nothing goes to any more too: threads may be in them
+    tsl::robin_set<u64> plain_loops;
+    // In FastmemPatchInfo::callback: the access is in such a loop
+    static constexpr u64 kInLoop = u64(1) << 63;
+    void AddFastmemSite(u64 at, FastmemPatchInfo info) {
+        if (in_loop) {
+            info.callback |= kInLoop;
+        }
+        fastmem_patch_info.emplace(at, info);
+    }
     static size_t GuestRegOffset(int guest) {
         return guest == 32 ? JSO(cpsr_nzcv) : guest == 31 ? JSO(sp) : JSO(reg) + sizeof(u64) * static_cast<size_t>(guest);
     }
     std::optional<Xbyak::Reg64> PinnedHost(int guest) const {
         std::optional<Xbyak::Reg64> host;
-        conf.pinned_regs.ForEach([&](int g, int h) {
+        pins.ForEach([&](int g, int h) {
             if (g == guest) {
                 host = Xbyak::Reg64{h};
             }
@@ -208,7 +314,7 @@ protected:
     }
     bool IsPinnedHost(int host) const {
         bool pinned = false;
-        conf.pinned_regs.ForEach([&](int, int h) { pinned |= h == host; });
+        pins.ForEach([&](int, int h) { pinned |= h == host; });
         return pinned;
     }
     // the pinned guest registers to / from the JitState: all, or those that a call into C++ keeps or does not keep
@@ -224,17 +330,68 @@ protected:
     void (*memory_exclusive_write_128)();
     void GenMemory128Accessors();
 
-    // x86Sim Load 1: flat (sorted vector) maps: ~2K fallbacks each, built once per process and only looked up; as
-    // std::map they were ~390 KB of 64-byte nodes in every process's heap (same keys, same sorted iteration order).
-    using FallbackMap = boost::container::flat_map<std::tuple<bool, size_t, int, int>, void (*)()>;
-    FallbackMap read_fallbacks;
-    FallbackMap write_fallbacks;
-    FallbackMap exclusive_write_fallbacks;
+    // What calls the callback of an access that faulted, for each kind of access: ordered or not, its bits (kInXmm added), and the
+    // registers of its address and value. Each has a place, which its key tells, and is made there when it is needed first
+    // (MakeFallback): there are thousands, a process uses a few, and all of them took 4 MB of memory and most of its start.
+    class FallbackMap {
+    public:
+        enum class Kind : u8 { Read, Write, ExclusiveWrite };
+        using Key = std::tuple<bool, size_t, int, int>;
+        using Function = void (*)();
+        static constexpr size_t kBytes = 512;  // each has room for so many
+        static constexpr std::array<size_t, 7> kBits{8, 16, 32, 33, 64, 65, 128};
+        static constexpr size_t kPerKind = 2 * kBits.size() * 256;
+
+        explicit FallbackMap(Kind kind)
+                : kind(kind) {}
+        void SetFirst(const u8* p) { first = p; }
+        /// null: there is no such access
+        Function operator[](const Key& key) const {
+            const auto [ordered, bits, address, value] = key;
+            const size_t b = static_cast<size_t>(std::find(kBits.begin(), kBits.end(), bits) - kBits.begin());
+            const auto is_gpr = [](int reg) { return reg >= 0 && reg < 16 && reg != 4 && reg != 15; };
+            const bool in_xmm = bits == 128 || bits % 8 == kInXmm;
+            const bool zero = kind == Kind::Write && value == kZeroValue && !ordered;
+            if (b == kBits.size() || !is_gpr(address) || value < 0 || value >= 16 || (!in_xmm && !is_gpr(value) && !zero) || (bits % 8 == kInXmm && (ordered || kind == Kind::ExclusiveWrite))) {
+                return nullptr;
+            }
+            return mcl::bit_cast<Function>(first + (((ordered * kBits.size() + b) * 16 + static_cast<size_t>(address)) * 16 + static_cast<size_t>(value)) * kBytes);
+        }
+        std::optional<Key> KeyOf(u64 function) const {
+            const u64 i = (function - reinterpret_cast<u64>(first)) / kBytes;
+            if (function < reinterpret_cast<u64>(first) || i >= kPerKind) {
+                return std::nullopt;
+            }
+            return Key{i / 256 >= kBits.size(), kBits[i / 256 % kBits.size()], static_cast<int>(i / 16 % 16), static_cast<int>(i % 16)};
+        }
+
+        const Kind kind;
+
+    private:
+        const u8* first = nullptr;
+    };
+    FallbackMap read_fallbacks{FallbackMap::Kind::Read};
+    FallbackMap write_fallbacks{FallbackMap::Kind::Write};
+    FallbackMap exclusive_write_fallbacks{FallbackMap::Kind::ExclusiveWrite};
+    const u8* fallbacks_begin = nullptr;
+    std::bitset<3 * FallbackMap::kPerKind> fallbacks_made;
     void GenFastmemFallbacks();
+    ArgCallback CallbackOf(FallbackMap::Kind kind, size_t bits) const;
+    void EmitFallback(FallbackMap::Kind kind, const FallbackMap::Key& key);
+    void MakeFallback(u64 function);
+    void CallFallback(FallbackMap::Function function) {
+        MakeFallback(mcl::bit_cast<u64>(function));
+        code.call(function);
+    }
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_call_stack_miss = nullptr;
     const void* terminal_handler_br_check = nullptr;
+    // the same with the guest PC in the register of this number, and not stored
+    std::array<const void*, 16> call_stack_miss_from{}, br_check_from{};
+    bool EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it);
+    static bool KeepsHostFlags(const A64EmitContext& ctx, const IR::Inst& inst);
+    const IR::Inst* set_in_place = nullptr;  // the SetX that EmitInPlace did
     const void* terminal_handler_call_check = nullptr;
     std::optional<u64> x30_stored;  // the constant the block being emitted stored to x30 last
     const void* terminal_handler_fast_dispatch_hint = nullptr;
@@ -278,7 +435,11 @@ protected:
     void EmitBranch(int cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step);
     // the guest PC the terminal goes to is in rax and not stored: the block's last instruction was its SetPC
     bool pc_in_rax = false;
-    void LoadTerminalPC();
+    // ... or it is in this register, for the side of a CheckBit that needs it
+    std::optional<Xbyak::Reg64> pc_in_reg;
+    bool guarded_link = false;  // the compare before that SetPC only set the flag
+    bool OnlyBeforeCheckBit(const A64EmitContext& ctx, const IR::Inst* set_pc) const;
+    Xbyak::Reg64 TerminalPC();
     void StoreTerminalPC();
 
     // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
@@ -290,8 +451,17 @@ protected:
     // FlagsUnreadAt). Called: set before the call of the function; its ret says so (flags_returned), as the code after the call
     // decides then
     enum class FlagsPath { Straight, Branched, Called };
-    bool FlagsUnreadAt(u64 pc, FlagsPath path, int budget = 64, int depth = 6);
-    bool FlagsUnreadInCall(u64 pc, bool& returned, int budget = 64, int depth = 6);
+    static constexpr int kFlagsBudget = 160;  // guest instructions that one look ahead reads
+    bool FlagsUnreadAt(u64 pc, FlagsPath path) {
+        int budget = kFlagsBudget;
+        return FlagsUnreadAt(pc, path, budget, 4);
+    }
+    bool FlagsUnreadAt(u64 pc, FlagsPath path, int& budget, int calls);
+    bool FlagsUnreadInCall(u64 pc, bool& returned) {
+        int budget = kFlagsBudget;
+        return FlagsUnreadInCall(pc, returned, budget, 4);
+    }
+    bool FlagsUnreadInCall(u64 pc, bool& returned, int& budget, int calls);
     bool flags_returned = false;
     std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
     // x86Sim (#913): of the blocks that may be saved, the guest pages outside their first kCachedBlockReach bytes that their look-ahead
@@ -334,6 +504,7 @@ protected:
     size_t StaticGroupCount() const { return (static_image.n_blocks + kStaticGroup - 1) / kStaticGroup; }
     std::vector<StaticGroup> BuildStaticGroups() const;
     std::optional<u64> StaticImageBlockAt(u64 off);
+    std::optional<size_t> StaticImageIndexAt(u64 off, bool dead_too);
     size_t checked_retranslations = 0;
     static constexpr u64 kCheckAfterFaults = 8;
     void OnFastmemFault(u64 rip);
@@ -352,6 +523,21 @@ protected:
     // x86Sim: folded [base + disp] accesses (EmitContext::folded_adds)
     void FindComputedAtUse(A64EmitContext& ctx);
     void FoldAddresses(A64EmitContext& ctx);
+    void FindPairMoves(A64EmitContext& ctx);
+    bool EmitPairMove(A64EmitContext& ctx, IR::Inst* inst, bool read);
+    bool EmitSplitRead(A64EmitContext& ctx, IR::Inst* inst);
+    void EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst);
+    void PrepareFastmemCall(u64 rip, FakeCall& fc) {
+        if (fc.call_rip & kInLoop) {
+            fc.call_rip &= ~kInLoop;
+            fc.pinned_routines = LoopRoutines(rip);
+        }
+    }
+    void FinishFastmemCall(const FakeCall& fc) {
+        code.EnableWriting();
+        MakeFallback(fc.call_rip);
+        code.DisableWriting();
+    }
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();
     std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;

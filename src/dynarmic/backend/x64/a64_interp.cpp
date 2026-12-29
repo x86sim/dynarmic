@@ -53,8 +53,8 @@ struct Interp {
     void SetR(bool sf, u32 n, u64 v) { SetX(n, v & Mask(sf)); }
     void SetRSP(bool sf, u32 n, u64 v) { SetXSP(n, v & Mask(sf)); }
 
-    u32 Nzcv() const { return NZCV::FromX64(s.cpsr_nzcv) >> 28; }
-    void SetNzcv(u32 nzcv) { s.cpsr_nzcv = NZCV::ToX64(nzcv << 28); }
+    u32 Nzcv() const { return s.GetPstate() >> 28; }
+    void SetNzcv(u32 nzcv) { s.SetPstate(nzcv << 28); }
 
     bool Cond(u32 cond) const {
         const u32 f = Nzcv();

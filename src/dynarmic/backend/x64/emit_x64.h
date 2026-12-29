@@ -125,6 +125,16 @@ struct EmitContext {
     bool ComputedAtUse(const IR::Value& v) const {
         return !computed_at_use.empty() && !v.IsImmediate() && std::find(computed_at_use.begin(), computed_at_use.end(), v.GetInst()) != computed_at_use.end();
     }
+    /// x86Sim: values in an XMM register that has zeros above them (a U32's or U64's, or the low element that a U128 was loaded for)
+    /// ... and from which bit on those are
+    std::vector<std::pair<const IR::Inst*, size_t>> upper_zero;
+    size_t ZerosFrom(const IR::Value& v) const {
+        const auto it = v.IsImmediate() ? upper_zero.end() : std::find_if(upper_zero.begin(), upper_zero.end(), [&](const auto& z) { return z.first == v.GetInst(); });
+        return it == upper_zero.end() ? 128 : it->second;
+    }
+    bool IsUpperZero(const IR::Value& v, size_t from) const { return ZerosFrom(v) <= from; }
+    /// x86Sim: loads of 32 or 64 bits that go straight to an XMM register, as all that uses them is the extension to a vector
+    std::vector<const IR::Inst*> xmm_loads;
     /// Whether the accesses of the block may have an address of several parts (the condition of FoldAddresses)
     bool folds_addresses = false;
     struct Sum {
@@ -259,6 +269,7 @@ protected:
     Xbyak::Label EmitCond(IR::Cond cond);
     // x86Sim: brings cond into the host flags where it is not there yet; the condition code that answers it (HostCC)
     int EmitHostCond(IR::Cond cond);
+    bool HostFlagsAreOf(const IR::Value& v) const { return flags_of_result && !v.IsImmediate() && v.GetInst() == flags_of_result; }
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)
@@ -274,6 +285,10 @@ protected:
     // instruction before a CheckBit terminal: it sets the host flag only (no setcc), and that SetCheckBit stores nothing
     bool check_bit_flag_only = false;
     HostFlags host_flags_kind = HostFlags::Arm;
+    // The And, AndNot, Or or Eor whose result the host flags are still those of, as a test of it would set them; null: none
+    const IR::Inst* flags_of_result = nullptr;
+    // A select that finds the guest's flags stored loads all of them for the readers after it, and says so here
+    bool load_all_flags = false;
     // x86Sim: the host condition code that answers cond from the host flags, -1: none. 16 and 17: equal (e and np) and
     // not equal (ne or p) after a ucomis.
     static int HostCC(IR::Cond cond, HostFlags kind);
@@ -531,7 +546,7 @@ protected:
         std::vector<Link> own_links;
         std::vector<u32> own_pages;
 
-        static u64 Pc(u64 desc) { return desc & ((u64(1) << 56) - 1); }
+        static u64 Pc(u64 desc) { return desc & ((u64(1) << (desc >> 58 & 1 ? 47 : 56)) - 1); }  // (A64::LocationDescriptor::PCBits)
         static bool BlockLess(const Block& a, const Block& b) { return Pc(a.desc) != Pc(b.desc) ? Pc(a.desc) < Pc(b.desc) : a.desc < b.desc; }
         // index of desc's block or n_blocks
         size_t Index(u64 desc) const;

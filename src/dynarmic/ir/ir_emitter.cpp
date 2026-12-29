@@ -924,6 +924,14 @@ U8 IREmitter::SM4AccessSubstitutionBox(const U8& a) {
     return Inst<U8>(Opcode::SM4AccessSubstitutionBox, a);
 }
 
+U128 IREmitter::SHA1Hash(const U128& x, const U128& y, const U128& w, SHA1Function function) {
+    return Inst<U128>(Opcode::SHA1Hash, x, y, w, Imm8(static_cast<u8>(function)));
+}
+
+U128 IREmitter::SHA1MessageSchedule1(const U128& x, const U128& y) {
+    return Inst<U128>(Opcode::SHA1MessageSchedule1, x, y);
+}
+
 U128 IREmitter::SHA256Hash(const U128& x, const U128& y, const U128& w, bool part1) {
     return Inst<U128>(Opcode::SHA256Hash, x, y, w, Imm1(part1));
 }
@@ -1677,6 +1685,11 @@ U128 IREmitter::VectorReduceAdd(size_t esize, const U128& a) {
     }
 
     UNREACHABLE();
+}
+
+U128 IREmitter::VectorReduceMinMax(size_t esize, const U128& a, bool max, bool is_signed) {
+    ASSERT(esize == 8 || esize == 16);
+    return Inst<U128>(esize == 8 ? Opcode::VectorReduceMinMax8 : Opcode::VectorReduceMinMax16, a, Imm1(max), Imm1(is_signed));
 }
 
 U128 IREmitter::VectorRotateLeft(size_t esize, const U128& a, u8 amount) {

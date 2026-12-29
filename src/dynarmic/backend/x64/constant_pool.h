@@ -34,7 +34,8 @@ public:
     size_t TotalBytes() const { return pool.size_bytes(); }
     size_t UsedBytes() const { return insertion_point * align_size; }
     /// Overwrite pool[0..used) and bump insertion_point so later GetConstant won't clobber.
-    void Restore(const u8* data, size_t used_bytes);
+    /// reuse: constants that are there are found by GetConstant (a table of them all; else the code to come gets its own)
+    void Restore(const u8* data, size_t used_bytes, bool reuse);
     /// x86Sim Speed 18: put the next new constant at this byte offset (never backwards).
     void SetInsertionOffset(size_t bytes) { if (bytes / align_size > insertion_point) insertion_point = bytes / align_size; }
 

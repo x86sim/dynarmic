@@ -114,7 +114,8 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
         return gprs;
     }();
 
-    RegAlloc reg_alloc{code, gpr_order, any_xmm};
+    std::vector<HostLocInfo> locations;
+    RegAlloc reg_alloc{code, gpr_order, any_xmm, {}, locations};
     A32EmitContext ctx{conf, reg_alloc, block};
 
     // Start emitting.

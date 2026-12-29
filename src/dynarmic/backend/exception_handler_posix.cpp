@@ -28,6 +28,7 @@
 #include <mcl/stdint.hpp>
 
 #if defined(MCL_ARCHITECTURE_X86_64)
+#    include "dynarmic/backend/x64/a64_jitstate.h"
 #    include "dynarmic/backend/x64/block_of_code.h"
 #elif defined(MCL_ARCHITECTURE_ARM64)
 #    include <oaknut/code_block.hpp>
@@ -199,6 +200,9 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
             FakeCall fc = iter->cb(CTX_RIP);
 
 #    if defined(__linux__)
+            if (fc.pinned_routines[0]) {
+                std::memcpy(mcl::bit_cast<u8*>(mctx.gregs[REG_R15]) + JSO(store_pinned), fc.pinned_routines.data(), sizeof(fc.pinned_routines));
+            }
             if (fc.address_reg >= 0) {
                 // Xbyak / x86 register numbers -> ucontext gregs
                 static constexpr int kGreg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,

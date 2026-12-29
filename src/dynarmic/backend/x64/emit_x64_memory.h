@@ -6,6 +6,7 @@
 #include <mcl/bit_cast.hpp>
 #include <xbyak/xbyak.h>
 
+#include "dynarmic/backend/x64/emit_x64_memory_constants.h"
 #include "dynarmic/backend/x64/a32_emit_x64.h"
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
@@ -19,6 +20,7 @@ namespace Dynarmic::Backend::X64 {
 namespace {
 
 using namespace Xbyak::util;
+
 
 constexpr size_t page_bits = 12;
 constexpr size_t page_size = 1 << page_bits;

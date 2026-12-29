@@ -279,6 +279,8 @@ OPCODE(AESMixColumns,                                       U128,           U128
 OPCODE(SM4AccessSubstitutionBox,                            U8,             U8                                                              )
 
 // SHA instructions
+OPCODE(SHA1Hash,                                            U128,           U128,           U128,           U128,           U8              )
+OPCODE(SHA1MessageSchedule1,                                U128,           U128,           U128                                            )
 OPCODE(SHA256Hash,                                          U128,           U128,           U128,           U128,           U1              )
 OPCODE(SHA256MessageSchedule0,                              U128,           U128,           U128                                            )
 OPCODE(SHA256MessageSchedule1,                              U128,           U128,           U128,           U128                            )
@@ -468,6 +470,8 @@ OPCODE(VectorReduceAdd8,                                    U128,           U128
 OPCODE(VectorReduceAdd16,                                   U128,           U128                                                            )
 OPCODE(VectorReduceAdd32,                                   U128,           U128                                                            )
 OPCODE(VectorReduceAdd64,                                   U128,           U128                                                            )
+OPCODE(VectorReduceMinMax8,                                 U128,           U128,           U1,             U1                              )
+OPCODE(VectorReduceMinMax16,                                U128,           U128,           U1,             U1                              )
 OPCODE(VectorRotateWholeVectorRight,                        U128,           U128,           U8                                              )
 OPCODE(VectorRoundingHalvingAddS8,                          U128,           U128,           U128                                            )
 OPCODE(VectorRoundingHalvingAddS16,                         U128,           U128,           U128                                            )

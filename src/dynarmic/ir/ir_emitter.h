@@ -218,6 +218,10 @@ public:
 
     U8 SM4AccessSubstitutionBox(const U8& a);
 
+    enum class SHA1Function { Choose, Parity, Majority };
+    /// ARM's SHA1C, SHA1P, SHA1M: four rounds on x, with e in the lowest element of y
+    U128 SHA1Hash(const U128& x, const U128& y, const U128& w, SHA1Function function);
+    U128 SHA1MessageSchedule1(const U128& x, const U128& y);
     U128 SHA256Hash(const U128& x, const U128& y, const U128& w, bool part1);
     U128 SHA256MessageSchedule0(const U128& x, const U128& y);
     U128 SHA256MessageSchedule1(const U128& x, const U128& y, const U128& z);
@@ -290,6 +294,8 @@ public:
     U128 VectorReverseElementsInWordGroups(size_t esize, const U128& a);
     U128 VectorReverseElementsInLongGroups(size_t esize, const U128& a);
     U128 VectorReduceAdd(size_t esize, const U128& a);
+    /// The largest or smallest element of 8 or 16 bits
+    U128 VectorReduceMinMax(size_t esize, const U128& a, bool max, bool is_signed);
     U128 VectorRotateLeft(size_t esize, const U128& a, u8 amount);
     U128 VectorRotateRight(size_t esize, const U128& a, u8 amount);
     U128 VectorRotateWholeVectorRight(const U128& a, u8 amount);

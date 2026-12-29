@@ -37,7 +37,7 @@ Xbyak::Address ConstantPool::GetConstant(const Xbyak::AddressFrame& frame, u64 l
     return frame[code.rip + iter->second];
 }
 
-void ConstantPool::Restore(const u8* data, size_t used_bytes) {
+void ConstantPool::Restore(const u8* data, size_t used_bytes, bool reuse) {
     ASSERT(used_bytes <= pool.size_bytes());
     ASSERT(used_bytes % align_size == 0);
     if (used_bytes == 0) {
@@ -49,8 +49,10 @@ void ConstantPool::Restore(const u8* data, size_t used_bytes) {
     if (new_point > insertion_point) {
         insertion_point = new_point;
     }
-    // Rebuild the lookup map from restored slots so later GetConstant reuses them.
     constant_info.clear();
+    if (!reuse) {
+        return;
+    }
     // x86Sim Speed 18: all-zero slots may be gaps of a merged pool (another builder's region): not reused.
     for (size_t i = 0; i < insertion_point; i++) {
         if (pool[i].first == 0 && pool[i].second == 0) continue;

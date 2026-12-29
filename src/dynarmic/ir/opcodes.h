@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 
 #include <fmt/format.h>
@@ -34,8 +35,30 @@ constexpr size_t OpcodeCount = static_cast<size_t>(Opcode::NUM_OPCODE);
 /// Get return type of an opcode
 Type GetTypeOf(Opcode op);
 
+namespace detail {
+// x86Sim: from the text of a list. Inst::NumArgs runs for every loop over arguments while translating
+consteval std::uint8_t CountOf(const char* list) {
+    std::uint8_t n = *list != 0;
+    for (; *list != 0; list++) {
+        n += *list == ',';
+    }
+    return n;
+}
+inline constexpr std::array num_args_of{
+#define OPCODE(name, type, ...) CountOf(#__VA_ARGS__),
+#define A32OPC(name, type, ...) CountOf(#__VA_ARGS__),
+#define A64OPC(name, type, ...) CountOf(#__VA_ARGS__),
+#include "./opcodes.inc"
+#undef OPCODE
+#undef A32OPC
+#undef A64OPC
+};
+}  // namespace detail
+
 /// Get the number of arguments an opcode accepts
-size_t GetNumArgsOf(Opcode op);
+inline size_t GetNumArgsOf(Opcode op) {
+    return detail::num_args_of[static_cast<size_t>(op)];
+}
 
 /// Get the required type of an argument of an opcode
 Type GetArgTypeOf(Opcode op, size_t arg_index);

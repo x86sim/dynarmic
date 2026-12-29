@@ -6,12 +6,17 @@
  * translate those cases the same way; a differing case is shown in full with `run FILE --case N --dump`.
  *
  *   dynarmic_x86sim_diff gen SEED COUNT FILE         write COUNT random cases (FOCUS=SUBS_imm,CSEL,...: mostly these)
+ *   dynarmic_x86sim_diff loops SEED COUNT FILE       ... in loops that go round a few times, with branches, exits and loops in
+ *                                                    them (compare X86SIM_A64_LOOPS=0 with the default)
  *   dynarmic_x86sim_diff run FILE [options]          one "case hash" line per case
  *     --interp N     interpret a block its first N runs (UserConfig::interpret_threshold; default 0: JIT only)
  *     --pin LIST     pinned guest registers (default 32,0,8; "none": no pinning)
  *     --disasm       print the host code of each case's blocks
  *     --shared       shared translations (as libarm64jit; default: a thread's own)
  *     --image        translate every block ahead, in the order and layout of the AOT image builder (with --shared)
+ *     --patched      one instruction is another one at first: that is run, then put right and invalidated, and the case is run
+ *     --saved        as --image, and saved to a file and loaded from it by a process's other translator: as an image every other
+ *                    case, else as a process's own translations
  *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
  *   dynarmic_x86sim_diff one FILE HEX...             write one sandbox case of these instructions
  *     --case N       only case N;  --from N: cases N and later;  --dump: print the final state instead of its hash
@@ -31,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -40,6 +46,7 @@
 #include <csignal>
 #include <pthread.h>
 #include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <sys/time.h>
@@ -205,7 +212,8 @@ bool ShouldTestInst(u32 instruction, u64 pc) {
     return true;
 }
 
-// FOCUS (environment, comma-separated decoder names, e.g. SUBS_imm,CSEL,CBZ): 3 of 4 instructions are one of these
+// FOCUS (environment, comma-separated decoder names, e.g. SUBS_imm,CSEL,CBZ): 3 of 4 instructions are one of these. With FEW too
+// they are all on the first four registers
 u32 GenInst(u64 pc) {
     static const std::vector<InstructionGenerator> focus = [] {
         std::vector<InstructionGenerator> g;
@@ -228,7 +236,8 @@ u32 GenInst(u64 pc) {
     }();
     if (!focus.empty() && RandInt(0, 3) != 0) {
         for (;;) {
-            const u32 inst = focus[RandInt<size_t>(0, focus.size() - 1)].Generate();
+            static const bool few = std::getenv("FEW") != nullptr;
+            const u32 inst = focus[RandInt<size_t>(0, focus.size() - 1)].Generate() & (few ? ~0x001C'039Cu : ~0u);
             if (ShouldTestInst(inst, pc)) {
                 return inst;
             }
@@ -257,7 +266,80 @@ u32 GenInst(u64 pc) {
     }
 }
 
-void Gen(u64 seed, size_t count, const char* path) {
+// An instruction for a loop: it goes on to the next one, and leaves the loops' counters alone
+u32 GenLoopInst(u64 pc, const std::vector<u32>& counters) {
+    for (;;) {
+        const u32 inst = GenInst(pc);
+        const A64::LocationDescriptor location{pc, {}};
+        IR::Block block{location};
+        A64::TranslateSingleInstruction(block, location, inst);
+        bool good = !block.HasTerminal();
+        for (const auto& i : block) {
+            if (i.GetOpcode() == IR::Opcode::A64SetX || i.GetOpcode() == IR::Opcode::A64SetW) {
+                good &= std::find(counters.begin(), counters.end(), static_cast<u32>(i.GetArg(0).GetA64RegRef())) == counters.end();
+            }
+        }
+        if (good) {
+            return inst;
+        }
+    }
+}
+
+void GenLoops(Case& c) {
+    const u32 outer = RandInt<u32>(0, 28), inner = (outer + RandInt<u32>(1, 28)) % 29;
+    const std::vector<u32> counters{outer, inner};
+    const auto put = [&](u32 inst) { c.insns[c.n++] = inst; };
+    const auto random = [&](u32 n) {
+        for (; n > 0; n--) {
+            put(GenLoopInst(c.pc + 4 * c.n, counters));
+        }
+    };
+    const auto skip = [&](u32 over) {  // a branch over the next instructions
+        const u32 by = over + 1, reg = RandInt<u32>(0, 30);
+        switch (RandInt(0, 3)) {
+        case 0: put(0x3400'0000 | RandInt<u32>(0, 1) << 24 | RandInt<u32>(0, 1) << 31 | by << 5 | reg); break;  // cbz, cbnz
+        default: put(0x5400'0000 | by << 5 | RandInt<u32>(0, 13)); break;
+        }
+    };
+    const auto back = [&](u32 counter, u32 to) {
+        const u32 from = c.n;
+        if (RandInt(0, 1)) {
+            put(0xF100'0400 | counter << 5 | counter);  // subs x, x, #1; b.ne
+            put(0x5400'0001 | (static_cast<u32>(static_cast<s32>(to) - static_cast<s32>(from + 1)) & 0x7FFFF) << 5);
+        } else {
+            put(0xD100'0400 | counter << 5 | counter);  // sub; cbnz
+            put(0xB500'0000 | (static_cast<u32>(static_cast<s32>(to) - static_cast<s32>(from + 1)) & 0x7FFFF) << 5 | counter);
+        }
+    };
+    c.n = 0;
+    random(RandInt<u32>(0, 2));
+    put(0xD280'0000 | RandInt<u32>(1, 30) << 5 | outer);  // movz
+    const u32 head = c.n;
+    random(RandInt<u32>(1, 5));
+    const int shape = RandInt(0, 3);
+    if (shape == 1) {
+        const u32 over = RandInt<u32>(1, 4);
+        skip(over);
+        random(over);
+    } else if (shape == 2) {  // a loop within it
+        put(0xD280'0000 | RandInt<u32>(1, 6) << 5 | inner);
+        const u32 in = c.n;
+        random(RandInt<u32>(1, 5));
+        back(inner, in);
+    } else if (shape == 3) {  // a way out, to behind the loop
+        const u32 rest = RandInt<u32>(1, 6);
+        put(0x5400'0000 | (rest + 3) << 5 | RandInt<u32>(0, 13));
+        random(rest);
+        back(outer, head);
+        random(RandInt<u32>(0, 3));
+        return;
+    }
+    random(RandInt<u32>(0, 6));
+    back(outer, head);
+    random(RandInt<u32>(0, 3));
+}
+
+void Gen(u64 seed, size_t count, const char* path, bool loops) {
     detail::g_rand_int_generator.seed(u32(seed));
     FILE* f = std::fopen(path, "wb");
     for (size_t k = 0; k < count; k++) {
@@ -286,14 +368,31 @@ void Gen(u64 seed, size_t count, const char* path) {
             v[0] = rv[0];
             v[1] = rv[1];
         }
-        for (u32 i = 0; i < c.n; i++) {
-            c.insns[i] = GenInst(c.pc + 4 * i);
+        if (loops) {
+            GenLoops(c);
+        } else {
+            for (u32 i = 0; i < c.n; i++) {
+                c.insns[i] = GenInst(c.pc + 4 * i);
+            }
         }
         c.insns[c.n++] = kSvcEnd;
         c.mem_seed = RandInt<u64>(0, ~u64(0));
         std::fwrite(&c, sizeof c, 1, f);
     }
     std::fclose(f);
+}
+
+// An instruction of the case that it ends without too: no branch back, and nothing that may be a loop's counter
+u32 PatchPlace(const Case& c, size_t k) {
+    for (u32 i = 0; i < c.n; i++) {
+        const u32 at = static_cast<u32>((k * 7 + i) % (c.n - 1)), inst = c.insns[at];
+        const bool back = (inst & 0x7E00'0000) == 0x3400'0000 || (inst & 0xFF00'0000) == 0x5400'0000 ? (inst >> 23 & 1) != 0 : false;
+        const bool counts = (inst & 0xDFFF'FC00) == 0xD100'0400 || (inst & 0xFFE0'0000) == 0xD280'0000;
+        if (!back && !counts) {
+            return at;
+        }
+    }
+    return c.n;
 }
 
 int Run(const char* path, int argc, char** argv) {
@@ -304,7 +403,7 @@ int Run(const char* path, int argc, char** argv) {
     bool dump = false;
     bool disasm = false;
     bool checked = false;
-    bool shared = false, image = false;
+    bool shared = false, image = false, saved = false, patched = false;
     A64::PinnedRegisters pin{32, 0, 8};
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
@@ -318,6 +417,10 @@ int Run(const char* path, int argc, char** argv) {
             shared = true;
         } else if (a == "--image") {
             shared = image = true;
+        } else if (a == "--patched") {
+            patched = true;
+        } else if (a == "--saved") {
+            shared = image = saved = true;
         } else if (a == "--checked") {
             checked = true;
         } else if (a == "--disasm") {
@@ -383,8 +486,8 @@ int Run(const char* path, int argc, char** argv) {
     conf.flags_undefined_across_calls = false;  // a case is no program: every final flag counts
     const auto shared_code = shared ? A64::Jit::MakeSharedCode(conf) : nullptr;
     auto jit_ptr = shared ? std::make_unique<A64::Jit>(conf, shared_code) : std::make_unique<A64::Jit>(conf);
-    A64::Jit& jit = *jit_ptr;
-    env.jit = &jit;
+    std::atomic<A64::Jit*> running_jit{jit_ptr.get()};
+    const std::string saved_file = "/dev/shm/x86sim_diff." + std::to_string(getpid()) + ".";
 
     std::atomic<u64> running{~u64(0)};
     std::atomic<bool> done{false};
@@ -397,7 +500,7 @@ int Run(const char* path, int argc, char** argv) {
             same = (r == last && r != ~u64(0)) ? same + 1 : 0;
             last = r;
             if (same >= 4) {
-                jit.HaltExecution(HaltReason::UserDefined2);
+                running_jit.load()->HaltExecution(HaltReason::UserDefined2);
                 same = 0;
             }
         }
@@ -408,38 +511,73 @@ int Run(const char* path, int argc, char** argv) {
             continue;
         }
         const Case& c = cases[k];
-        env.c = &c;
-        env.outside.clear();
-        env.events.clear();
+        Case before = c;
+        const u32 patch = patched ? PatchPlace(c, k) : c.n;
+        if (patch < c.n) {
+            before.insns[patch] = 0xD503201F;  // nop
+        }
+        env.c = &before;
         FillSandbox(c.mem_seed);
-        std::memcpy(g_sandbox, g_pristine.data(), kSandboxSize);
         std::array<u64, 31> regs;
         std::memcpy(regs.data(), c.regs, sizeof regs);
         std::array<A64::Vector, 32> vecs;
         for (size_t i = 0; i < 32; i++) {
             vecs[i] = {c.vecs[i][0], c.vecs[i][1]};
         }
-        jit.ClearCache();
-        jit.ClearExclusiveState();
-        jit.SetRegisters(regs);
-        jit.SetVectors(vecs);
-        jit.SetSP(c.sp);
-        jit.SetPC(c.pc);
-        jit.SetPstate(c.pstate);
-        jit.SetFpcr(c.fpcr);
-        jit.SetFpsr(0);
+        jit_ptr->ClearCache();
         if (image) {
             std::vector<u64> work{A64::LocationDescriptor{c.pc, FP::FPCR{c.fpcr}}.UniqueHash()};
             for (size_t blocks = 0; !work.empty() && blocks < 64;) {
                 const u64 location = work.back();
                 work.pop_back();
-                blocks += jit.PretranslateCollect(location, work);
+                blocks += jit_ptr->PretranslateCollect(location, work);
             }
         }
-        tpidr = 0x1111;
-        running = k;
-        const HaltReason hr = jit.Run();
-        running = ~u64(0);
+        std::shared_ptr<A64::Jit::SharedCode> other_code;
+        std::unique_ptr<A64::Jit> other_jit;
+        if (saved) {
+            const u8 uuid[16]{};
+            const u64 lo = c.pc & ~u64(0xFFF), hi = c.pc + 4 * c.n;
+            other_code = A64::Jit::MakeSharedCode(conf);
+            other_jit = std::make_unique<A64::Jit>(conf, other_code);
+            if (A64::Jit::SavePersistentCache(*shared_code, saved_file, uuid, 1, lo, hi) != 0) {
+                A64::Jit::LoadPersistentCache(*other_code, saved_file, uuid, 1, lo, hi, k % 2 != 0);
+            }
+            for (const auto& f : std::filesystem::directory_iterator("/dev/shm")) {  // the image, and what comes with one that is mapped (setarch -R)
+                if (f.path().string().starts_with(saved_file)) {
+                    std::error_code ec;
+                    std::filesystem::remove(f.path(), ec);
+                }
+            }
+        }
+        A64::Jit& jit = saved ? *other_jit : *jit_ptr;
+        env.jit = &jit;
+        running_jit = &jit;
+        const auto run = [&] {
+            env.outside.clear();
+            env.events.clear();
+            std::memcpy(g_sandbox, g_pristine.data(), kSandboxSize);
+            jit.ClearExclusiveState();
+            jit.SetRegisters(regs);
+            jit.SetVectors(vecs);
+            jit.SetSP(c.sp);
+            jit.SetPC(c.pc);
+            jit.SetPstate(c.pstate);
+            jit.SetFpcr(c.fpcr);
+            jit.SetFpsr(0);
+            tpidr = 0x1111;
+            running = k;
+            const HaltReason hr = jit.Run();
+            running = ~u64(0);
+            return hr;
+        };
+        if (patch < c.n) {
+            run();
+            jit.InvalidateCacheRange(c.pc + 4 * patch, 4);
+        }
+        env.c = &c;
+        const HaltReason hr = run();
+        running_jit = jit_ptr.get();
         if (disasm) {
             jit.DumpDisassembly();
         }
@@ -717,6 +855,7 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    prctl(PR_SET_DUMPABLE, 0);  // a case may crash: no core dump of each
     if (argc >= 5 && std::string(argv[1]) == "bench") {
         return Bench(argv[2], std::strtoull(argv[3], nullptr, 0), std::strtoull(argv[4], nullptr, 0), argc >= 6 ? std::strtoull(argv[5], nullptr, 0) : 100000);
     }
@@ -724,8 +863,8 @@ int main(int argc, char** argv) {
         std::printf("%zu\n", sizeof(Case));
         return 0;
     }
-    if (argc >= 5 && std::string(argv[1]) == "gen") {
-        Gen(std::strtoull(argv[2], nullptr, 0), std::strtoull(argv[3], nullptr, 0), argv[4]);
+    if (argc >= 5 && (std::string(argv[1]) == "gen" || std::string(argv[1]) == "loops")) {
+        Gen(std::strtoull(argv[2], nullptr, 0), std::strtoull(argv[3], nullptr, 0), argv[4], std::string(argv[1]) == "loops");
         return 0;
     }
     if (argc >= 4 && std::string(argv[1]) == "one") {  // one FILE HEX...: a sandbox case of these instructions

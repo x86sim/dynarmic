@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <optional>
@@ -54,6 +55,11 @@ public:
     void AddValue(IR::Inst* inst);
 
     void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const;
+
+    /// The guest register whose place in the JitState has this value as well (RegAlloc::SetHome), and how many bits of it: what was
+    /// loaded as a W register is zero-extended here, but not there
+    std::optional<std::uint8_t> home;
+    size_t home_bits = 0;
 
 private:
     // Current instruction state
@@ -112,15 +118,16 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    /// x86Sim: a host register that holds a guest register, and that one's offset from r15
+    /// x86Sim: a host register that holds a guest register (in a loop an XMM register too: LoopMap), and that one's offset from r15
     struct Pinned {
         HostLoc loc;
         s32 offset;
     };
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<Pinned> pinned = {});
+    /// locations: for this one to work with. They keep their memory from one block to the next
+    explicit RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order, std::span<const Pinned> pinned, std::vector<HostLocInfo>& locations);
 
     /// without: an argument that is not defined, as the instruction computes it itself (EmitContext::computed_at_use)
-    ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
+    ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {}, std::optional<size_t> also_without = {});
     void RegisterPseudoOperation(IR::Inst* inst);
     bool IsValueLive(IR::Inst* inst) const;
 
@@ -141,7 +148,7 @@ public:
     /// x86Sim: a host register that holds a guest register all the time (not in gpr_order). A read of the guest register
     /// is DefineValue(inst, reg): UseGpr hands out the register itself, everything else copies. Before the guest register
     /// is written, FreePinned moves what is still needed of its old value (beyond the arguments of `args`' instruction).
-    void FreePinned(const Xbyak::Reg64& reg);
+    void FreePinned(const Xbyak::Reg& reg);
     void FreeAllPinned();
     /// x86Sim: a read of a guest register that is not pinned (X0 to X30): the value stays in the JitState, an operand in memory
     /// for whoever can take one, and is loaded when something needs it in a register. Before the guest register is written,
@@ -152,9 +159,22 @@ public:
     /// The value is only there, and the current instruction is the last to use it
     bool IsStored(const Argument& arg) const;
     bool IsStoredIn(const Argument& arg, size_t guest) const;
+    bool IsStoredIn(const IR::Inst* value, size_t guest) const { return ValueLocation(value) == HostLocGuest(guest); }
+    /// reg's value was just stored to the guest register's place: when it has to make room it goes there, without a store
+    void SetHome(const Xbyak::Reg64& reg, size_t guest) {
+        HostLocInfo& info = LocInfo(static_cast<HostLoc>(reg.getIdx()));
+        info.home = static_cast<std::uint8_t>(guest);
+        info.home_bits = 64;
+    }
+    void ForgetHome(size_t guest);
+    void ForgetHomes();
     /// For a value that nothing reads
     void DefineUnread(IR::Inst* inst);
-    bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
+    bool IsIn(const Argument& arg, const Xbyak::Reg& reg) const;
+    /// The XMM register that has the argument and nothing wider than so many bits
+    std::optional<Xbyak::Xmm> XmmWithin(const Argument& arg, size_t bits) const;
+    /// Of the values in the register: the bits of the widest one
+    size_t WidthIn(const Xbyak::Reg& reg) const;
     /// x86Sim: of two operands that may change places, puts the one first that a UseScratchGpr takes over without a copy
     void OrderForScratch(ArgumentInfo& args) const;
     /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
@@ -201,9 +221,9 @@ public:
 private:
     friend struct Argument;
 
-    std::vector<HostLoc> gpr_order;
-    std::vector<HostLoc> xmm_order;
-    std::vector<Pinned> pinned;
+    std::span<const HostLoc> gpr_order;
+    std::span<const HostLoc> xmm_order;
+    std::span<const Pinned> pinned;
     // x86Sim: HostCall: the pinned registers that C++ does not keep, in the JitState until the end of the instruction, and what
     // values they held: these stay theirs
     std::vector<std::pair<Pinned, HostLocInfo>> stored_pinned;
@@ -236,12 +256,28 @@ private:
 
     void SpillRegister(HostLoc loc);
     HostLoc FindFreeSpill() const;
+    bool GoHome(HostLoc loc);
+    // x86Sim: an instruction that needs more registers than are left borrows one of a guest register, whose value waits in a spill slot
+    // until the end of the instruction
+    struct Borrowed {
+        HostLoc loc, slot;
+        HostLocInfo info;
+    };
+    std::vector<Borrowed> borrowed;
+    std::optional<HostLoc> Borrow(bool xmm);
+    std::span<const HostLoc> OrderOf(HostLoc loc) const { return HostLocIsXMM(loc) ? xmm_order : gpr_order; }
+    bool AllLocked(std::span<const HostLoc> order) const { return std::all_of(order.begin(), order.end(), [this](HostLoc loc) { return LocInfo(loc).IsLocked(); }); }
+    bool MustBorrow(std::span<const HostLoc> desired) const { return !in_host_call && (desired.data() == gpr_order.data() || desired.data() == xmm_order.data()) && AllLocked(desired); }
+    void MakeRoomFor(HostLoc loc);
+    void StorePinned(const Pinned& p);
+    void LoadPinned(const Pinned& p);
 
-    std::vector<HostLocInfo> hostloc_info;
+    std::vector<HostLocInfo>& hostloc_info;
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only
     // those (ReleaseAll() of an untouched one changes nothing): it walked all 96 (16 GPRs, 16 XMMs, 64 spill slots)
     // after every IR instruction, ~5% of translating.
     std::array<u64, 3> scope_dirty{};
+    std::array<u64, 3> ever_dirty{};  // ... since the start of the block
     HostLocInfo& LocInfo(HostLoc loc);
     const HostLocInfo& LocInfo(HostLoc loc) const;
 

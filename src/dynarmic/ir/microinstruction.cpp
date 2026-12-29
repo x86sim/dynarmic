@@ -665,24 +665,28 @@ size_t Inst::NumArgs() const {
     return GetNumArgsOf(op);
 }
 
-// x86Sim: GetArg's and SetArg's checks are debug-only, as VerificationPass is: two opcode-table lookups (and a type
-// compare) per call, several million calls per boot while translating; they only ever catch translator bugs.
-Value Inst::GetArg(size_t index) const {
-    DEBUG_ASSERT_MSG(index < GetNumArgsOf(op), "Inst::GetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
-    DEBUG_ASSERT_MSG(!args[index].IsEmpty() || GetArgTypeOf(op, index) == IR::Type::Opaque, "Inst::GetArg: index {} is empty", index, args[index].GetType());
+#ifndef NDEBUG
+void Inst::CheckArg(size_t index) const {
+    ASSERT_MSG(index < GetNumArgsOf(op), "Inst::GetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
+    ASSERT_MSG(!args[index].IsEmpty() || GetArgTypeOf(op, index) == IR::Type::Opaque, "Inst::GetArg: index {} is empty", index, args[index].GetType());
+}
+#endif
 
-    return args[index];
+bool Inst::IsImmediateIdentity() const {
+    return args[0].IsImmediate();
 }
 
 void Inst::SetArg(size_t index, Value value) {
-    DEBUG_ASSERT_MSG(index < GetNumArgsOf(op), "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
-    DEBUG_ASSERT_MSG(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)), "Inst::SetArg: type {} of argument {} not compatible with operation {} ({})", value.GetType(), index, op, GetArgTypeOf(op, index));
+#ifndef NDEBUG
+    ASSERT_MSG(index < GetNumArgsOf(op), "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
+    ASSERT_MSG(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)), "Inst::SetArg: type {} of argument {} not compatible with operation {} ({})", value.GetType(), index, op, GetArgTypeOf(op, index));
+#endif
 
     if (!args[index].IsImmediate()) {
-        UndoUse(args[index]);
+        UndoUse(args[index].GetInst());
     }
     if (!value.IsImmediate()) {
-        Use(value);
+        Use(value.GetInst());
     }
 
     args[index] = value;
@@ -696,7 +700,7 @@ void Inst::Invalidate() {
 void Inst::ClearArgs() {
     for (auto& value : args) {
         if (!value.IsImmediate()) {
-            UndoUse(value);
+            UndoUse(value.GetInst());
         }
         value = {};
     }
@@ -708,37 +712,35 @@ void Inst::ReplaceUsesWith(Value replacement) {
     op = Opcode::Identity;
 
     if (!replacement.IsImmediate()) {
-        Use(replacement);
+        Use(replacement.GetInst());
     }
 
     args[0] = replacement;
 }
 
-void Inst::Use(const Value& value) {
-    value.GetInst()->use_count++;
+void Inst::Use(Inst* value) {
+    value->use_count++;
 
     if (IsAPseudoOperation()) {
         if (op == Opcode::GetNZCVFromOp) {
-            ASSERT_MSG(value.GetInst()->MayGetNZCVFromOp(), "This value doesn't support the GetNZCVFromOp pseduo-op");
+            ASSERT_MSG(value->MayGetNZCVFromOp(), "This value doesn't support the GetNZCVFromOp pseduo-op");
         }
 
-        Inst* insert_point = value.GetInst();
+        Inst* insert_point = value;
         while (insert_point->next_pseudoop) {
             insert_point = insert_point->next_pseudoop;
-            DEBUG_ASSERT(insert_point->GetArg(0).GetInst() == value.GetInst());
         }
         insert_point->next_pseudoop = this;
     }
 }
 
-void Inst::UndoUse(const Value& value) {
-    value.GetInst()->use_count--;
+void Inst::UndoUse(Inst* value) {
+    value->use_count--;
 
     if (IsAPseudoOperation()) {
-        Inst* insert_point = value.GetInst();
+        Inst* insert_point = value;
         while (insert_point->next_pseudoop != this) {
             insert_point = insert_point->next_pseudoop;
-            DEBUG_ASSERT(insert_point->GetArg(0).GetInst() == value.GetInst());
         }
         insert_point->next_pseudoop = next_pseudoop;
         next_pseudoop = nullptr;

@@ -25,8 +25,9 @@ class BlockOfCode;
 struct A64JitState {
     using ProgramCounterType = u64;
 
-    // x86Sim Perf 20: r15 points kR15Bias bytes into the state, so reg[0..30] and sp ([-128, +120]) are disp8 operands
-    // (x16-x30 and sp took a 4-byte displacement each); every r15-relative offset is JSO(field).
+    // x86Sim Perf 20: r15 points kR15Bias bytes into the state, so pc and reg[0..30] ([-128, +120]) are disp8 operands
+    // (x16-x30 took a 4-byte displacement each); every r15-relative offset is JSO(field). With pc before them the pairs that
+    // functions save (x21 and x22, ...) are 16 aligned bytes (A64EmitX64::FindPairMoves).
     static constexpr std::ptrdiff_t kR15Bias = 128;
 
     A64JitState() {
@@ -49,20 +50,22 @@ struct A64JitState {
     /// No guest PC that belongs to entry i
     static constexpr u64 NoDispatch(size_t i) { return i == 0 ? 4 : 0; }
 
+    u64 pc = 0;
     std::array<u64, 31> reg{};
     u64 sp = 0;
-    u64 pc = 0;
 
-    u32 cpsr_nzcv = 0;
+    // As lahf and seto leave a compare in ax: N, Z and V, and in bit 8 the borrow, which is the inverse of C. Compares are what
+    // sets the flags most, and need no cmc then. The upper half may have anything.
+    u32 cpsr_nzcv = NZCV::x64_borrow;
 
     u32 GetPstate() const {
-        return NZCV::FromX64(cpsr_nzcv);
+        return NZCV::FromX64(cpsr_nzcv ^ NZCV::x64_borrow);
     }
     void SetPstate(u32 new_pstate) {
-        cpsr_nzcv = NZCV::ToX64(new_pstate);
+        cpsr_nzcv = NZCV::ToX64(new_pstate) ^ NZCV::x64_borrow;
     }
 
-    alignas(16) std::array<u64, 64> vec{};  // Extension registers.
+    alignas(64) std::array<u64, 64> vec{};  // Extension registers.
 
     // For internal use (See: BlockOfCode::RunCode)
     u32 guest_MXCSR = 0x00001f80;
@@ -125,6 +128,11 @@ struct A64JitState {
         bool check_bit;
     } spill{};
 
+    // x86Sim: the code that stores what translated code has of the guest's registers, and that loads it again. What handles an
+    // access that faulted calls them: a loop with a register map of its own has other ones (FakeCall::pinned_routines)
+    const void* store_pinned = nullptr;
+    const void* load_pinned = nullptr;
+
     alignas(16) std::array<Dispatch, kDispatchEntries> dispatch;
 };
 
@@ -133,6 +141,8 @@ struct A64JitState {
 #endif
 
 using CodePtr = const void*;
+
+static_assert(offsetof(A64JitState, reg) % 16 == 8);
 
 // x86Sim Perf 20: an A64JitState field's offset from r15
 #define JSO(field) (static_cast<std::ptrdiff_t>(offsetof(::Dynarmic::Backend::X64::A64JitState, field)) - ::Dynarmic::Backend::X64::A64JitState::kR15Bias)
