@@ -1992,6 +1992,17 @@ void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         const bool needs_rounding_correction = ctx.FPCR(fpcr_controlled).FZ();
         const bool needs_nan_correction = !(ctx.FPCR(fpcr_controlled).DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN));
 
+        if (ctx.nan_traps && fpcr_controlled && !needs_rounding_correction && code.HasHostFeature(HostFeature::FMA)) {
+            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+            const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(args[1]);
+            const Xbyak::Xmm xmm_c = ctx.reg_alloc.UseXmm(args[2]);
+            const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+            FCODE(vcmpp)(xmm0, result, result, EmitContext::unordered_signalling);  // for HandleNaNTrap: ARM takes the addend's NaN first, x86 last
+            FCODE(vfmadd231p)(result, xmm_b, xmm_c);
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
             auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 

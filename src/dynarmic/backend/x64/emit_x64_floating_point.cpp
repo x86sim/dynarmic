@@ -735,6 +735,24 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         const bool needs_rounding_correction = ctx.FPCR().FZ();
         const bool needs_nan_correction = !ctx.FPCR().DN();
 
+        if (ctx.nan_traps && !needs_rounding_correction && code.HasHostFeature(HostFeature::FMA)) {
+            if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+                ctx.upper_zero.emplace_back(inst, fsize);
+            }
+            const Xbyak::Xmm operand2 = ctx.reg_alloc.UseXmm(args[1]);
+            const Xbyak::Xmm operand3 = ctx.reg_alloc.UseXmm(args[2]);
+            const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+            // for HandleNaNTrap, which does both: ARM takes the addend's NaN first, x86 last, and x86 doesn't negate the factor's
+            FCODE(vcmps)(xmm0, result, negate_product ? operand2 : result, EmitContext::unordered_signalling);
+            if constexpr (negate_product) {
+                FCODE(vfnmadd231s)(result, operand2, operand3);
+            } else {
+                FCODE(vfmadd231s)(result, operand2, operand3);
+            }
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
             const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
             const Xbyak::Xmm operand2 = ctx.reg_alloc.UseXmm(args[1]);

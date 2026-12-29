@@ -90,6 +90,53 @@ TEST_CASE("A64: invalid operations that raise an exception", "[a64]") {
         CHECK(FP::FPSR{jit.GetFpsr()}.IOC());
     }
 
+    SECTION("fused multiply-adds: the addend's NaN comes first") {
+        constexpr u64 other = 0x7ff8'0000'0000'9999, infinity = 0x7ff0'0000'0000'0000, sign = 0x8000'0000'0000'0000;
+        const u64 one = std::bit_cast<u64>(1.0), two = std::bit_cast<u64>(2.0);
+        jit.SetVector(0, {0, 0});
+        jit.SetVector(1, {quiet, one});
+        jit.SetVector(2, {other, two});
+        jit.SetVector(3, {one, one});
+        jit.SetVector(4, {infinity, infinity});
+        jit.SetVector(5, {signalling, one});
+        jit.SetVector(6, {quiet, one});
+        oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+
+        SECTION("of quiet ones, which raise nothing on ARM") {
+            code.FMADD(D10, D2, D3, D1);
+            code.FMSUB(D11, D2, D3, D1);
+            code.FMSUB(D12, D2, D3, D3);             // the factor's, negated
+            code.FMSUB(D13, D3, D2, D3);             // the other one's isn't
+            code.FMLA(V6.D2(), V2.D2(), V3.D2());  // one lane of two
+            run(env.code_mem.size());
+
+            CHECK(low(10) == quiet);
+            CHECK(low(11) == quiet);
+            CHECK(low(12) == (other ^ sign));
+            CHECK(low(13) == other);
+            CHECK(jit.GetVector(6) == A64::Vector{quiet, std::bit_cast<u64>(3.0)});
+            CHECK_FALSE(FP::FPSR{jit.GetFpsr()}.IOC());
+        }
+        SECTION("infinity times zero makes one") {
+            code.FMADD(D10, D4, D0, D1);
+            code.FMADD(D11, D4, D0, D3);
+            run(env.code_mem.size());
+
+            CHECK(low(10) == default_nan);
+            CHECK(low(11) == default_nan);
+            CHECK(FP::FPSR{jit.GetFpsr()}.IOC());
+        }
+        SECTION("a signalling one comes before it") {
+            code.FMADD(D10, D3, D5, D1);
+            code.FMLA(V6.D2(), V5.D2(), V3.D2());
+            run(env.code_mem.size());
+
+            CHECK(low(10) == (signalling | 0x0008'0000'0000'0000));
+            CHECK(jit.GetVector(6) == A64::Vector{signalling | 0x0008'0000'0000'0000, two});
+            CHECK(FP::FPSR{jit.GetFpsr()}.IOC());
+        }
+    }
+
     SECTION("a place that raises it often is translated again") {
         oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
         oaknut::Label loop;

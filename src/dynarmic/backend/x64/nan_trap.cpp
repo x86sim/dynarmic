@@ -19,7 +19,12 @@
 #    include <mcl/stdint.hpp>
 
 #    include "dynarmic/backend/exception_handler.h"
+#    include "dynarmic/backend/x64/a64_jitstate.h"
+#    include "dynarmic/backend/x64/emit_x64.h"
+#    include "dynarmic/common/fp/fpcr.h"
+#    include "dynarmic/common/fp/fpsr.h"
 #    include "dynarmic/common/fp/info.h"
+#    include "dynarmic/common/fp/op/FPMulAdd.h"
 #    include "dynarmic/common/fp/util.h"
 
 namespace Dynarmic::A64 {
@@ -44,14 +49,78 @@ u64 Register(const mcontext_t& m, ZydisRegister reg) {
     return reg == ZYDIS_REGISTER_NONE ? 0 : static_cast<u64>(m.gregs[greg[static_cast<size_t>(ZydisRegisterGetId(reg))]]);
 }
 
+Backend::X64::A64JitState& StateOf(const mcontext_t& m) {
+    return *reinterpret_cast<Backend::X64::A64JitState*>(m.gregs[REG_R15] - Backend::X64::A64JitState::kR15Bias);
+}
+
+// The host's flag stays clear, as it can't be told from the one of a compare that is there for its exception only
+void MoveInvalidFlag(mcontext_t& m) {
+    StateOf(m).fpsr_exc |= m.fpregs->mxcsr & 1;
+    m.fpregs->mxcsr &= ~u32(1);
+}
+
+bool DecodeAt(u64 rip, ZydisDecodedInstruction& ins, std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT>& ops) {
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(rip), ZYDIS_MAX_INSTRUCTION_LENGTH, &ins, ops.data()));
+}
+
+// A fused multiply-add at `rip`, or the compare that comes before one: does it as ARM does
+bool FusedMultiplyAdd(mcontext_t& m, u64 rip) {
+    ZydisDecodedInstruction ins;
+    std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT> ops;
+    if (!DecodeAt(rip, ins, ops)) {
+        return false;
+    }
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_VCMPSS:
+    case ZYDIS_MNEMONIC_VCMPSD:
+    case ZYDIS_MNEMONIC_VCMPPS:
+    case ZYDIS_MNEMONIC_VCMPPD:
+        rip += ins.length;
+        if (ins.raw.imm[0].value.u != Backend::X64::EmitContext::unordered_signalling || !DecodeAt(rip, ins, ops)) {
+            return false;
+        }
+        break;
+    default:
+        break;
+    }
+    if (ins.operand_count_visible != 3 || ops[2].type != ZYDIS_OPERAND_TYPE_REGISTER || ins.avx.vector_length != 128) {
+        return false;
+    }
+    const auto compute = [&]<typename FPT>(FPT, size_t lanes, bool negate) {
+        auto& state = StateOf(m);
+        std::array<std::array<FPT, 16 / sizeof(FPT)>, 3> v;  // the addend, which the result replaces, and the factors
+        for (size_t i = 0; i < 3; i++) {
+            std::memcpy(v[i].data(), &m.fpregs->_xmm[ZydisRegisterGetId(ops[i].reg.value)], 16);
+        }
+        FP::FPSR fpsr;
+        for (size_t i = 0; i < lanes; i++) {
+            v[0][i] = (negate ? FP::FPMulSub<FPT> : FP::FPMulAdd<FPT>)(v[0][i], v[1][i], v[2][i], FP::FPCR{state.fpcr}, fpsr);
+        }
+        std::memcpy(&m.fpregs->_xmm[ZydisRegisterGetId(ops[0].reg.value)], v[0].data(), 16);
+        state.fpsr_exc |= fpsr.Value();
+        m.fpregs->mxcsr &= ~u32(1);
+        m.gregs[REG_RIP] = static_cast<greg_t>(rip + ins.length);
+        return true;
+    };
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_VFMADD231SS: return compute(u32{}, 1, false);
+    case ZYDIS_MNEMONIC_VFMADD231SD: return compute(u64{}, 1, false);
+    case ZYDIS_MNEMONIC_VFNMADD231SS: return compute(u32{}, 1, true);
+    case ZYDIS_MNEMONIC_VFNMADD231SD: return compute(u64{}, 1, true);
+    case ZYDIS_MNEMONIC_VFMADD231PS: return compute(u32{}, 4, false);
+    case ZYDIS_MNEMONIC_VFMADD231PD: return compute(u64{}, 2, false);
+    default: return false;
+    }
+}
+
 // The instruction at `rip`, if it is one that translated code has for arithmetic of the guest (EmitContext::nan_traps): those of AVX.
 // What gets a NaN in another way for its own use has the ones of SSE.
 std::optional<Operation> Decode(const mcontext_t& m, u64 rip) {
-    ZydisDecoder decoder;
-    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     ZydisDecodedInstruction ins;
     std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT> ops;
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(rip), ZYDIS_MAX_INSTRUCTION_LENGTH, &ins, ops.data()))) {
+    if (!DecodeAt(rip, ins, ops)) {
         return std::nullopt;
     }
     bool scalar = false;
@@ -152,6 +221,9 @@ bool HandleNaNTrap(int signal, const siginfo_t* info, void* raw_context) {
         }
         m.gregs[REG_EFL] &= ~kTrapFlag;
         m.fpregs->mxcsr &= ~kInvalidMask;
+        if (Backend::IsJitCodeAddress(static_cast<u64>(m.gregs[REG_RIP]))) {
+            MoveInvalidFlag(m);
+        }
         return true;
     }
     if (signal != SIGFPE || info->si_code != FPE_FLTINV || (m.fpregs->mxcsr & kInvalidMask)) {
@@ -161,6 +233,9 @@ bool HandleNaNTrap(int signal, const siginfo_t* info, void* raw_context) {
     const bool translated = Backend::IsJitCodeAddress(rip);
     if (translated) {
         Backend::OnNaNTrap(rip);
+        if (FusedMultiplyAdd(m, rip)) {
+            return true;
+        }
     }
     const auto op = translated ? Decode(m, rip) : std::nullopt;
     if (!op) {  // a compare, a conversion, or code of the host: it gets what it does with the exception masked
@@ -173,6 +248,7 @@ bool HandleNaNTrap(int signal, const siginfo_t* info, void* raw_context) {
     const Vector result = Compute(*op);
     m.fpregs->mxcsr = _mm_getcsr() & ~kInvalidMask;
     _mm_setcsr(own);
+    MoveInvalidFlag(m);
     std::memcpy(&m.fpregs->_xmm[op->result], result.data(), 16);
     m.gregs[REG_RIP] += op->length;
     return true;
