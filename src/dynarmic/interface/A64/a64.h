@@ -239,7 +239,8 @@ public:
     std::optional<std::uint64_t> GuestBlockAtHostAddress(std::uint64_t rip);
     /// Pinned guest registers (UserConfig::pinned_regs) live in host registers inside translated code: takes them from a signal
     /// context's registers into this Jit's state, or puts them back. host: by x86-64 register number.
-    void LoadPinnedFromHost(const std::array<std::uint64_t, 16>& host);
+    /// rip: where it was interrupted (a loop has other guest registers there), xmm: its XMM registers, one after the other
+    void LoadPinnedFromHost(std::uint64_t rip, const std::array<std::uint64_t, 16>& host, const void* xmm);
     void StorePinnedToHost(std::array<std::uint64_t, 16>& host) const;
     /// Where interrupted translated code (at a block's own stack depth) jumps to leave Run() at once (the pinned
     /// registers and MXCSR are written back on the way).

@@ -371,14 +371,14 @@ bool A64EmitX64::EmitSplitRead(A64EmitContext& ctx, IR::Inst* inst) {
     for (const size_t i : {1, 0}) {
         const u64 at = code.getCurr<u64>();
         code.mov(to[i], qword[vaddr + disp + 8 * i]);
-        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, size_t{64}, vaddr.getIdx(), to[i].getIdx())])});
+        AddFastmemSite(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, size_t{64}, vaddr.getIdx(), to[i].getIdx())])});
     }
     code.L(*end);
     ctx.deferred_emits.emplace_back([=, this] {
         code.L(*aligned);
         const u64 at = code.getCurr<u64>();
         code.vmovups(both, xword[vaddr + disp]);
-        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, size_t{128}, vaddr.getIdx(), both.getIdx())])});
+        AddFastmemSite(at, FastmemPatchInfo{code.getCurr<u64>(), mcl::bit_cast<u64>(read_fallbacks[std::make_tuple(false, size_t{128}, vaddr.getIdx(), both.getIdx())])});
         code.vmovq(to[0], both);
         code.vpextrq(to[1], both, 1);
         code.jmp(*end, code.T_NEAR);
@@ -431,17 +431,17 @@ bool A64EmitX64::EmitPairMove(A64EmitContext& ctx, IR::Inst* inst, bool read) {
                 const u64 swap = code.getCurr<u64>();
                 code.vpermilpd(both, both, 1);
                 code.jmp(reinterpret_cast<const void*>(behind), code.T_NEAR);
-                fastmem_patch_info.emplace(at, FastmemPatchInfo{swap, fallback});
+                AddFastmemSite(at, FastmemPatchInfo{swap, fallback});
             });
         } else {
-            fastmem_patch_info.emplace(at, FastmemPatchInfo{behind, fallback});
+            AddFastmemSite(at, FastmemPatchInfo{behind, fallback});
         }
         ctx.reg_alloc.DefineUnread(inst);
     } else {
         move(both, state);
         const u64 at = code.getCurr<u64>();
         code.vmovups(memory, both);
-        fastmem_patch_info.emplace(at, FastmemPatchInfo{code.getCurr<u64>(), fallback});
+        AddFastmemSite(at, FastmemPatchInfo{code.getCurr<u64>(), fallback});
     }
     pair->done = true;
     return true;
@@ -559,10 +559,20 @@ void A64EmitX64::GenFastmemFallbacks() {
             code.pushfq();  // the translated code may count on them after the access (KeepsHostFlags)
             code.sub(rsp, 8);
             ABI_PushRegistersAndAdjustStack(code, regs);
-            EmitPinnedStore();
+            code.call(qword[r15 + JSO(store_pinned)]);
+            code.sub(rsp, 8);
+            code.push(qword[r15 + JSO(load_pinned)]);  // (the callback may run translated code)
         } else {
+            const bool result = except && HostLocIsGPR(*except);  // (it may be in the place of a guest register)
+            if (result) {
+                code.mov(qword[rsp + 8], HostLocToReg64(*except));
+            }
+            code.call(qword[rsp]);
+            if (result) {
+                code.mov(HostLocToReg64(*except), qword[rsp + 8]);
+            }
+            code.add(rsp, 16);
             ABI_PopRegistersAndAdjustStack(code, regs);
-            EmitPinnedLoad(kPinnedAll, except);
             code.add(rsp, 8);
             code.popfq();
         }

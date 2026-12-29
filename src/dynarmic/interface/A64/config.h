@@ -175,8 +175,9 @@ struct PAuthAddressLayout {
 class PinnedRegisters {
 public:
     /// x86-64 register numbers. C++ keeps the first kCalleeSaved; translated code saves the others around its calls into C++.
-    static constexpr std::array<std::uint8_t, 10> hosts{12, 13, 14, 5, 8, 9, 10, 11, 7, 6};
+    static constexpr std::array<std::uint8_t, 11> hosts{12, 13, 14, 5, 8, 9, 10, 11, 7, 6, 3};
     static constexpr std::size_t kCalleeSaved = 4;
+    static constexpr std::size_t kMost = 10;  // the last one is for a loop with a map of its own (Backend::X64::LoopMap)
 
     constexpr PinnedRegisters(std::initializer_list<int> list = {}) {
         for (const int guest : list) {
@@ -184,11 +185,16 @@ public:
         }
     }
     constexpr void Add(int guest) {
-        if (guest >= 0 && guest <= 32 && count < hosts.size()) {
+        if (guest >= 0 && guest <= 32 && count < kMost) {
             guests[count++] = static_cast<std::uint8_t>(guest);
         }
     }
     constexpr std::size_t size() const { return count; }
+    constexpr int Guest(std::size_t i) const { return guests[i]; }
+    constexpr void Set(std::size_t i, int guest) {
+        guests[i] = static_cast<std::uint8_t>(guest);
+        count = i < count ? count : i + 1;
+    }
     /// f(guest register, host register), of those in [from, to)
     template<typename F>
     constexpr void ForEach(F&& f, std::size_t from = 0, std::size_t to = hosts.size()) const {

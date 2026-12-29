@@ -385,7 +385,7 @@ void RegAlloc::FreeStored(size_t guest) {
     if (!LocInfo(loc).HasLaterUses()) {
         return;
     }
-    if (AllLocked()) {
+    if (AllLocked(gpr_order)) {
         const HostLoc slot = FindFreeSpill();
         code.push(GuestToOpArg(loc));
         code.pop(code.qword[SpillToOpArg(slot).getRegExp()]);
@@ -455,18 +455,35 @@ bool RegAlloc::IsPinned(HostLoc loc) const {
     return std::any_of(pinned.begin(), pinned.end(), [loc](const Pinned& p) { return p.loc == loc; });
 }
 
-void RegAlloc::FreePinned(const Xbyak::Reg64& reg) {
-    const auto loc = static_cast<HostLoc>(reg.getIdx());
+static HostLoc LocationOf(const Xbyak::Reg& reg) {
+    return reg.isXMM() ? HostLocXmmIdx(reg.getIdx()) : HostLocRegIdx(reg.getIdx());
+}
+
+void RegAlloc::StorePinned(const Pinned& p) {
+    HostLocIsXMM(p.loc) ? code.vmovaps(code.xword[Xbyak::util::r15 + p.offset], HostLocToXmm(p.loc)) : code.mov(code.qword[Xbyak::util::r15 + p.offset], HostLocToReg64(p.loc));
+}
+
+void RegAlloc::LoadPinned(const Pinned& p) {
+    HostLocIsXMM(p.loc) ? code.vmovaps(HostLocToXmm(p.loc), code.xword[Xbyak::util::r15 + p.offset]) : code.mov(HostLocToReg64(p.loc), code.qword[Xbyak::util::r15 + p.offset]);
+}
+
+void RegAlloc::FreePinned(const Xbyak::Reg& reg) {
+    const auto loc = LocationOf(reg);
+    const auto& order = OrderOf(loc);
     ForgetConstant(loc);
     if (!LocInfo(loc).HasLaterUses()) {
         return;
     }
-    const HostLoc to = AllLocked() ? FindFreeSpill() : SelectARegister(gpr_order);
+    const HostLoc to = AllLocked(order) ? FindFreeSpill() : SelectARegister(order);
     Move(LocInfo(to).IsEmpty() ? to : FindFreeSpill(), loc);
 }
 
-bool RegAlloc::IsIn(const Argument& arg, const Xbyak::Reg64& reg) const {
-    return !arg.IsImmediate() && ValueLocation(arg.value.GetInst()) == static_cast<HostLoc>(reg.getIdx());
+bool RegAlloc::IsIn(const Argument& arg, const Xbyak::Reg& reg) const {
+    return !arg.IsImmediate() && ValueLocation(arg.value.GetInst()) == LocationOf(reg);
+}
+
+size_t RegAlloc::WidthIn(const Xbyak::Reg& reg) const {
+    return LocInfo(LocationOf(reg)).GetMaxBitWidth();
 }
 
 void RegAlloc::OrderForScratch(ArgumentInfo& args) const {
@@ -483,7 +500,7 @@ void RegAlloc::OrderForScratch(ArgumentInfo& args) const {
 }
 
 bool RegAlloc::TakeResultHint(std::span<const HostLoc> desired_locations) {
-    if (!result_hint || desired_locations.data() != gpr_order.data()) {
+    if (!result_hint || desired_locations.data() != OrderOf(*result_hint).data()) {
         return false;
     }
     const auto& info = std::as_const(*this).LocInfo(*result_hint);
@@ -491,7 +508,7 @@ bool RegAlloc::TakeResultHint(std::span<const HostLoc> desired_locations) {
 }
 
 Xbyak::Reg64 RegAlloc::ResultGpr() {
-    if (result_hint && !std::as_const(*this).LocInfo(*result_hint).HasLaterUses()) {
+    if (result_hint && HostLocIsGPR(*result_hint) && !std::as_const(*this).LocInfo(*result_hint).HasLaterUses()) {
         const HostLoc loc = *std::exchange(result_hint, std::nullopt);
         ForgetConstant(loc);
         LocInfo(loc).Overwrite();
@@ -502,7 +519,7 @@ Xbyak::Reg64 RegAlloc::ResultGpr() {
 
 void RegAlloc::FreeAllPinned() {
     for (const Pinned& p : pinned) {
-        FreePinned(HostLocToReg64(p.loc));
+        HostLocIsXMM(p.loc) ? FreePinned(HostLocToXmm(p.loc)) : FreePinned(HostLocToReg64(p.loc));
     }
 }
 
@@ -551,7 +568,7 @@ HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_
     const size_t max_bit_width = LocInfo(current_location).GetMaxBitWidth();
 
     if (IsPinned(current_location)) {
-        if (desired_locations.data() != gpr_order.data()) {
+        if (desired_locations.data() != OrderOf(current_location).data()) {
             return UseScratchImpl(use_value, desired_locations);
         }
         LocInfo(current_location).ReadLock();
@@ -568,7 +585,7 @@ HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_
         return UseScratchImpl(use_value, desired_locations);
     }
 
-    if (desired_locations.data() == gpr_order.data() && AllLocked()) {
+    if (MustBorrow(desired_locations)) {
         return UseScratchImpl(use_value, desired_locations);  // a copy in a register that is borrowed: the value stays where it is
     }
     const HostLoc destination_location = SelectARegister(desired_locations);
@@ -594,15 +611,20 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
     for (const auto& [p, info] : stored_pinned) {
         if (info.ContainsValue(use_inst)) {
             const HostLoc to = ScratchImpl(desired_locations);
-            const Xbyak::Reg64 reg = HostLocToReg64(to);
             const auto from = Xbyak::util::r15 + p.offset;
+            if (HostLocIsXMM(to)) {
+                const Xbyak::Xmm reg = HostLocToXmm(to);
+                bit_width == 128 ? code.vmovaps(reg, code.xword[from]) : bit_width == 64 ? code.vmovq(reg, code.qword[from]) : code.vmovd(reg, code.dword[from]);
+                return to;
+            }
+            const Xbyak::Reg64 reg = HostLocToReg64(to);
             bit_width == 64 ? code.mov(reg, code.qword[from]) : code.mov(reg.cvt32(), code.dword[from]);
             return to;
         }
     }
     const HostLoc current_location = *ValueLocation(use_inst);
 
-    if (result_hint == current_location && desired_locations.data() == gpr_order.data() && !LocInfo(current_location).IsLocked() &&
+    if (result_hint == current_location && desired_locations.data() == OrderOf(current_location).data() && !LocInfo(current_location).IsLocked() &&
         LocInfo(current_location).IsLastUse()) {
         result_hint.reset();
         ForgetConstant(current_location);
@@ -623,8 +645,8 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
     }
 
     const bool hinted = TakeResultHint(desired_locations);
-    if (!hinted && desired_locations.data() == gpr_order.data() && !in_host_call && AllLocked()) {
-        if (const auto loc = Borrow()) {
+    if (!hinted && MustBorrow(desired_locations)) {
+        if (const auto loc = Borrow(desired_locations.data() == xmm_order.data())) {
             EmitMove(bit_width, *loc, current_location);
             LocInfo(*loc).WriteLock();
             return *loc;
@@ -638,14 +660,17 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
     return destination_location;
 }
 
-std::optional<HostLoc> RegAlloc::Borrow() {
+std::optional<HostLoc> RegAlloc::Borrow(bool xmm) {
     for (auto p = pinned.rbegin(); p != pinned.rend(); ++p) {
+        if (HostLocIsXMM(p->loc) != xmm) {
+            continue;
+        }
         HostLocInfo& info = LocInfo(p->loc);
         if (info.IsLocked() || info.IsReferenced() || p->loc == result_hint) {
             continue;
         }
         const HostLoc slot = FindFreeSpill();
-        code.mov(SpillToOpArg(slot), HostLocToReg64(p->loc));
+        EmitMove(HostLocBitWidth(p->loc), slot, p->loc);
         LocInfo(slot).WriteLock();
         borrowed.push_back({p->loc, slot, std::exchange(info, {})});
         ForgetConstant(p->loc);
@@ -655,9 +680,8 @@ std::optional<HostLoc> RegAlloc::Borrow() {
 }
 
 HostLoc RegAlloc::ScratchImpl(std::span<const HostLoc> desired_locations) {
-    if (desired_locations.data() == gpr_order.data() && !TakeResultHint(desired_locations) && !in_host_call &&
-        AllLocked()) {
-        if (const auto loc = Borrow()) {
+    if (!TakeResultHint(desired_locations) && MustBorrow(desired_locations)) {
+        if (const auto loc = Borrow(desired_locations.data() == xmm_order.data())) {
             LocInfo(*loc).WriteLock();
             return *loc;
         }
@@ -688,7 +712,7 @@ void RegAlloc::HostCall(IR::Inst* result_def,
     if (stored_pinned.empty()) {
         for (const Pinned& p : pinned) {
             if (std::find(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end(), p.loc) != ABI_ALL_CALLER_SAVE.end()) {
-                code.mov(code.qword[Xbyak::util::r15 + p.offset], HostLocToReg64(p.loc));
+                StorePinned(p);
                 stored_pinned.emplace_back(p, std::exchange(LocInfo(p.loc), {}));
             }
         }
@@ -765,6 +789,14 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
 static_assert(FirstGuestLoc == NonSpillHostLocCount + SpillCount);
 static_assert(FirstGuestLoc + GuestLocCount <= 192, "RegAlloc::scope_dirty holds 192 locations");
 
+// A guest register comes back to loc, where the result of the instruction may be
+void RegAlloc::MakeRoomFor(HostLoc loc) {
+    if (!std::as_const(*this).LocInfo(loc).IsEmpty()) {
+        LocInfo(loc).ReleaseAll();
+        Move(FindFreeSpill(), loc);
+    }
+}
+
 void RegAlloc::EndOfAllocScope() {
     result_hint.reset();
     for (size_t w = 0; w < scope_dirty.size(); w++) {
@@ -774,16 +806,18 @@ void RegAlloc::EndOfAllocScope() {
         scope_dirty[w] = 0;
     }
     for (auto& b : borrowed) {
-        ASSERT(std::as_const(*this).LocInfo(b.loc).IsEmpty());
-        code.mov(HostLocToReg64(b.loc), SpillToOpArg(b.slot));
+        LocInfo(b.slot).WriteLock();
+        MakeRoomFor(b.loc);
+        LocInfo(b.slot).ReleaseAll();
+        EmitMove(HostLocBitWidth(b.loc), b.loc, b.slot);
         ForgetConstant(b.loc);
         hostloc_info[static_cast<size_t>(b.loc)] = std::move(b.info);
         hostloc_info[static_cast<size_t>(b.loc)].ReleaseAll();
     }
     borrowed.clear();
     for (auto& [p, info] : stored_pinned) {
-        ASSERT(std::as_const(*this).LocInfo(p.loc).IsEmpty());
-        code.mov(HostLocToReg64(p.loc), code.qword[Xbyak::util::r15 + p.offset]);
+        MakeRoomFor(p.loc);
+        LoadPinned(p);
         ForgetConstant(p.loc);
         hostloc_info[static_cast<size_t>(p.loc)] = std::move(info);
         hostloc_info[static_cast<size_t>(p.loc)].ReleaseAll();

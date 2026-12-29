@@ -1791,11 +1791,12 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
     const bool word = ctx.ComputedAtUse(inst->GetArg(0));  // ZeroExtendWordToLong
     const IR::Inst* const of = word ? inst->GetArg(0).GetInst() : inst;
     auto args = ctx.reg_alloc.GetArgumentInfo(word ? inst->GetArg(0).GetInst() : inst);
+    ctx.upper_zero.emplace_back(inst, word ? 32 : 64);
     if (args[0].IsImmediate()) {
         ctx.reg_alloc.DefineValue(inst, ctx.reg_alloc.UseScratchXmm(args[0]));  // of 16 bytes
         return;
     }
-    if (args[0].IsInXmm() && ctx.IsUpperZero(of->GetArg(0))) {
+    if (args[0].IsInXmm() && ctx.IsUpperZero(of->GetArg(0), word ? 32 : 64)) {
         ctx.reg_alloc.DefineValue(inst, args[0]);
         return;
     }

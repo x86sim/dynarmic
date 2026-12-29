@@ -151,6 +151,12 @@ public:
     std::uint8_t GetLocationHint() const { return location_hint; }
     void SetLocationHint(std::uint8_t hint) const { location_hint = hint; }
 
+    // x86Sim: the guest register (of the vector ones, 32 more) that was to have this value, before Optimization::A64GetSetElimination
+    // dropped the write, as another one follows. The value may be in that one's place: from here to there nothing sees the register.
+    static constexpr std::uint8_t kNoHome = 0xff;
+    std::uint8_t GetHome() const { return home; }
+    void SetHome(std::uint8_t reg) { home = reg; }
+
 private:
     void Use(const Value& value);
     void UndoUse(const Value& value);
@@ -159,6 +165,7 @@ private:
     unsigned use_count = 0;
     unsigned name = 0;
     mutable std::uint8_t location_hint = 0xff;  // in the padding before args
+    std::uint8_t home = kNoHome;
     std::array<Value, max_arg_count> args;
 
     // Linked list of pseudooperations associated with this instruction.

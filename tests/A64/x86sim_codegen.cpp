@@ -5,6 +5,7 @@
 // x86Sim: what the x64 backend makes of several guest instructions at once, with the settings of a phone's process (shared
 // translations, guest address == host address without a check, four pinned registers), against plain models of the instructions.
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <optional>
@@ -727,5 +728,118 @@ TEST_CASE("x86Sim: the image has each of its blocks, on any page, and no others"
     }
     for (const u64 pc : want) {
         CHECK(!std::binary_search(live.begin(), live.end(), pc));
+    }
+}
+
+// A loop has other guest registers in host registers than the code around it (LoopMap). Each access faults: its callback has to see
+// them all, and after eight the loop is translated again without.
+TEST_CASE("x86Sim: a loop with a register map of its own, in which every access faults", "[a64][x86sim]") {
+    enum class From { Live, Image, Own };
+    const std::string file = "x86sim_codegen_loop." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    const u64 lo = kCode, hi = kCode + 0x1000;
+    // 1: ldr x22, [x21], #8; add x23, x23, x22; cbz x23, 2f; eor x24, x24, x23; str x24, [x25], #8; add v20.2d, v20.2d, v21.2d;
+    //    subs x26, x26, #1; b.ne 1b; 2: svc
+    const std::vector<u32> code{0xF84086B6, 0x8B1602F7, 0xB40000D7, 0xCA170318, 0xF8008738, 0x4EF58694, 0xF100075A, 0x54FFFF21, kSvc};
+    for (const From from : {From::Live, From::Image, From::Own}) {
+        CAPTURE(static_cast<int>(from));
+        const auto program = [&](Phone& phone) {
+            phone.env.code = code;
+            phone.Start();
+        };
+        if (from != From::Live) {
+            Phone builder;
+            program(builder);
+            std::vector<u64> next{kCode};
+            for (size_t i = 0; i < next.size(); i++) {
+                std::vector<u64> successors;
+                builder.jit->PretranslateCollect(next[i], successors);
+                for (const u64 s : successors) {
+                    if (std::find(next.begin(), next.end(), s) == next.end()) {
+                        next.push_back(s);
+                    }
+                }
+            }
+            REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) >= 2);
+        }
+        Phone phone;
+        program(phone);
+        if (from != From::Live) {
+            REQUIRE(A64::Jit::LoadPersistentCache(*phone.shared, file, uuid.data(), 1, lo, hi, from == From::Image) >= 2);
+        }
+        std::remove(file.c_str());
+        for (const u64 stop_at : {u64{0}, u64{3}}) {  // of the turns: leaves in the middle
+            std::array<u64, 32> r;
+            for (u64 i = 0; i < 32; i++) {
+                r[i] = 0x1000 * (i + 1);
+            }
+            r[26] = 7;
+            A64::Vector v20{1, 2};
+            const A64::Vector v21{3, 5};
+            if (stop_at != 0) {
+                r[23] = 0;
+                for (u64 t = 0; t < stop_at; t++) {
+                    r[23] -= Env::At(r[21] + 8 * t);
+                }
+            }
+            for (size_t i = 0; i < 31; i++) {
+                phone.jit->SetRegister(i, r[i]);
+            }
+            phone.jit->SetSP(r[31]);
+            phone.jit->SetVector(20, v20);
+            phone.jit->SetVector(21, v21);
+            phone.Run(kCode);
+            size_t access = 0;
+            const auto seen = [&](size_t base) {
+                REQUIRE(access < phone.env.accesses.size());
+                const Access& a = phone.env.accesses[access++];
+                CHECK(a.address == r[base]);
+                for (size_t i = 0; i < 32; i++) {
+                    CAPTURE(access, i);
+                    CHECK((i == base || a.regs[i] == r[i]));
+                }
+            };
+            for (;;) {
+                seen(21);
+                r[22] = Env::At(r[21]);
+                r[21] += 8;
+                r[23] += r[22];
+                if (r[23] == 0) {
+                    break;
+                }
+                r[24] ^= r[23];
+                seen(25);
+                r[25] += 8;
+                v20 = {v20[0] + v21[0], v20[1] + v21[1]};
+                if (--r[26] == 0) {
+                    break;
+                }
+            }
+            CHECK(access == phone.env.accesses.size());
+            CHECK(phone.env.Registers() == r);
+            CHECK(phone.jit->GetVector(20) == v20);
+        }
+    }
+}
+
+// Where accesses of a block have faulted often, it is translated again with a check of their addresses, which needs a register more.
+TEST_CASE("x86Sim: an exclusive store in a block with address checks", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {0xF94000C5, 0x08187F4D, kSvc};  // ldr x5, [x6]; stxrb w24, w13, [x26]; svc
+    phone.Start();
+    std::array<u64, 32> r;
+    for (u64 i = 0; i < 32; i++) {
+        r[i] = 0x0102'0304'0000'0000 * (i + 1);
+    }
+    for (int run = 0; run < 12; run++) {
+        for (size_t i = 0; i < 31; i++) {
+            phone.jit->SetRegister(i, r[i]);
+        }
+        phone.jit->SetSP(r[31]);
+        phone.Run(kCode);
+        r[5] = Env::At(r[6]);
+        r[24] = 1;  // nothing was reserved
+        CAPTURE(run);
+        CHECK(phone.env.Registers() == r);
     }
 }

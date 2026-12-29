@@ -128,6 +128,11 @@ struct A64JitState {
         bool check_bit;
     } spill{};
 
+    // x86Sim: the code that stores what translated code has of the guest's registers, and that loads it again. What handles an
+    // access that faulted calls them: a loop with a register map of its own has other ones (FakeCall::pinned_routines)
+    const void* store_pinned = nullptr;
+    const void* load_pinned = nullptr;
+
     alignas(16) std::array<Dispatch, kDispatchEntries> dispatch;
 };
 

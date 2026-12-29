@@ -1284,6 +1284,28 @@ void EmitIR<IR::Opcode::VectorReduceAdd64>(oaknut::CodeGenerator& code, EmitCont
     EmitReduce<64>(code, ctx, inst, [&](auto& Dresult, auto Voperand) { code.ADDP(Dresult, Voperand); });
 }
 
+template<size_t size>
+static void EmitReduceMinMax(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    const bool max = inst->GetArg(1).GetU1(), is_signed = inst->GetArg(2).GetU1();
+    EmitReduce<size>(code, ctx, inst, [&](auto& Rresult, auto Voperand) {
+        if (max) {
+            is_signed ? code.SMAXV(Rresult, Voperand) : code.UMAXV(Rresult, Voperand);
+        } else {
+            is_signed ? code.SMINV(Rresult, Voperand) : code.UMINV(Rresult, Voperand);
+        }
+    });
+}
+
+template<>
+void EmitIR<IR::Opcode::VectorReduceMinMax8>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    EmitReduceMinMax<8>(code, ctx, inst);
+}
+
+template<>
+void EmitIR<IR::Opcode::VectorReduceMinMax16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    EmitReduceMinMax<16>(code, ctx, inst);
+}
+
 template<>
 void EmitIR<IR::Opcode::VectorRotateWholeVectorRight>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     EmitImmShift<8>(code, ctx, inst, [&](auto Vresult, auto Voperand, u8 shift_amount) {

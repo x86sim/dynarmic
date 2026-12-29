@@ -18,8 +18,10 @@
 
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
+#include "dynarmic/backend/x64/a64_loop_map.h"
 #include "dynarmic/backend/x64/emit_x64.h"
 #include "dynarmic/backend/x64/fastmem_table.h"
+#include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
@@ -40,8 +42,6 @@ inline Xbyak::RegExp FastmemBase(const A64::UserConfig& conf, Xbyak::Reg64 vaddr
     return Xbyak::util::r13 + vaddr;
 }
 
-
-class RegAlloc;
 
 struct A64EmitContext final : public EmitContext {
     A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block);
@@ -96,7 +96,16 @@ public:
      * Emit host machine code for a basic block with intermediate representation `block`.
      * @note block is modified.
      */
-    BlockDescriptor Emit(IR::Block& block);
+    BlockDescriptor Emit(IR::Block& block) { return Emit(block, nullptr); }
+    /// map: of the loop that the block is one of (LocationDescriptor::LoopHead), or goes into
+    BlockDescriptor Emit(IR::Block& block, const LoopMap* map);
+    bool HasLoopMaps() const;
+    /// Whether the loop that starts there may have a map of its own: not after accesses in it faulted often
+    bool MayHaveLoopMap(u64 head) const { return !plain_loops.count(head); }
+    /// Puts what the code at rip has of the guest's registers into the state, if that is in a loop with a map of its own
+    bool LoadLoopRegisters(A64JitState& state, u64 rip, const std::array<u64, 16>& host, const void* xmm);
+    /// A64JitState::store_pinned, load_pinned
+    std::array<const void*, 2> pinned_routines{};
 
     /// x86Sim: emit a hand-written x86 objc_msgSend cache probe for conf.inline_objc_*.
     BlockDescriptor EmitInlineObjCMsgSend(IR::LocationDescriptor descriptor);
@@ -219,12 +228,71 @@ protected:
     void ClearFastDispatchTable();
     std::vector<A64JitState*> threads;  // under shared_mutex
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs)
+    // What the code being emitted has there: UserConfig::pinned_regs, or in a loop with a map of its own that one's
+    A64::PinnedRegisters pins = conf.pinned_regs;
+    // ... that map: of the block being emitted, or that it goes into. While `pins` are the loop's, so are the XMM registers
+    const LoopMap* loop = nullptr;
+    bool in_loop = false;
+    std::optional<Xbyak::Xmm> PinnedVec(A64::Vec vec) const {
+        for (int i = 0; in_loop && i < 16; i++) {
+            if (loop->v[static_cast<size_t>(i)] == static_cast<int>(vec)) {
+                return Xbyak::Xmm{i};
+            }
+        }
+        return std::nullopt;
+    }
+    std::array<size_t, 32> zeros_from{};  // of those: from which bit on they are known to have zeros
+    bool GetVec(A64EmitContext& ctx, IR::Inst* inst, A64::Vec vec);
+    bool SetVec(A64EmitContext& ctx, IR::Inst* inst, RegAlloc::ArgumentInfo& args);
+    std::optional<HostLoc> VecHint(IR::Block& block, IR::Block::iterator it) const;
+    void EmitEnterLoop();
+    void EmitLeaveLoop();
+    // Emits what is outside of the loop
+    template<typename F>
+    void Outside(F&& f) {
+        const bool was = std::exchange(in_loop, false);
+        const A64::PinnedRegisters had = std::exchange(pins, conf.pinned_regs);
+        f();
+        in_loop = was;
+        pins = had;
+    }
+    // ... after the loop was left: for a terminal that goes nowhere within it
+    template<typename F>
+    bool LeavesLoop(F&& f) {
+        if (!in_loop) {
+            return false;
+        }
+        EmitLeaveLoop();
+        Outside(f);
+        return true;
+    }
+    // Code of the block behind its end: ways out of a loop with a map of its own, and those that store the flags
+    std::vector<std::function<void()>> exits;
+    // The block ends in an If on the host flags, which have not been stored: on the way to then_, to else_ they have to be
+    std::array<bool, 2> store_flags_to{};
+    void EmitStoreFlags(HostFlags kind);
+    const void* pinned_routines_done = nullptr;
+    void GenPinnedRoutines();
+    void EmitLoopRoutines();
+    // From the end of a block of such a loop: the length of its two routines, and an int3
+    static constexpr size_t kLoopTrailer = 5;
+    std::array<const void*, 2> LoopRoutines(u64 rip);
+    std::map<u64, u32> loop_code;  // start and size of the blocks of such loops, those that nothing goes to any more too: threads may be in them
+    tsl::robin_set<u64> plain_loops;
+    // In FastmemPatchInfo::callback: the access is in such a loop
+    static constexpr u64 kInLoop = u64(1) << 63;
+    void AddFastmemSite(u64 at, FastmemPatchInfo info) {
+        if (in_loop) {
+            info.callback |= kInLoop;
+        }
+        fastmem_patch_info.emplace(at, info);
+    }
     static size_t GuestRegOffset(int guest) {
         return guest == 32 ? JSO(cpsr_nzcv) : guest == 31 ? JSO(sp) : JSO(reg) + sizeof(u64) * static_cast<size_t>(guest);
     }
     std::optional<Xbyak::Reg64> PinnedHost(int guest) const {
         std::optional<Xbyak::Reg64> host;
-        conf.pinned_regs.ForEach([&](int g, int h) {
+        pins.ForEach([&](int g, int h) {
             if (g == guest) {
                 host = Xbyak::Reg64{h};
             }
@@ -233,7 +301,7 @@ protected:
     }
     bool IsPinnedHost(int host) const {
         bool pinned = false;
-        conf.pinned_regs.ForEach([&](int, int h) { pinned |= h == host; });
+        pins.ForEach([&](int, int h) { pinned |= h == host; });
         return pinned;
     }
     // the pinned guest registers to / from the JitState: all, or those that a call into C++ keeps or does not keep
@@ -402,6 +470,7 @@ protected:
     size_t StaticGroupCount() const { return (static_image.n_blocks + kStaticGroup - 1) / kStaticGroup; }
     std::vector<StaticGroup> BuildStaticGroups() const;
     std::optional<u64> StaticImageBlockAt(u64 off);
+    std::optional<size_t> StaticImageIndexAt(u64 off, bool dead_too);
     size_t checked_retranslations = 0;
     static constexpr u64 kCheckAfterFaults = 8;
     void OnFastmemFault(u64 rip);
@@ -424,6 +493,12 @@ protected:
     bool EmitPairMove(A64EmitContext& ctx, IR::Inst* inst, bool read);
     bool EmitSplitRead(A64EmitContext& ctx, IR::Inst* inst);
     void EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst);
+    void PrepareFastmemCall(u64 rip, FakeCall& fc) {
+        if (fc.call_rip & kInLoop) {
+            fc.call_rip &= ~kInLoop;
+            fc.pinned_routines = LoopRoutines(rip);
+        }
+    }
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();
     std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;

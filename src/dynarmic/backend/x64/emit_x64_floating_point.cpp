@@ -313,8 +313,8 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn,
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (ctx.IsUpperZero(inst->GetArg(0))) {
-        ctx.upper_zero.push_back(inst);  // what is above the result is the first operand's
+    if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+        ctx.upper_zero.emplace_back(inst, fsize);  // what is above the result is the first operand's
     }
 
     const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(args[0]);
@@ -667,8 +667,8 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
             const Xbyak::Xmm operand3 = ctx.reg_alloc.UseXmm(args[2]);
             const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
 
-            if (ctx.IsUpperZero(inst->GetArg(0))) {
-                ctx.upper_zero.push_back(inst);
+            if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+                ctx.upper_zero.emplace_back(inst, fsize);
             }
             code.movaps(result, operand1);
             if constexpr (negate_product) {

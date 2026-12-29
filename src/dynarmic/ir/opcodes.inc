@@ -468,6 +468,8 @@ OPCODE(VectorReduceAdd8,                                    U128,           U128
 OPCODE(VectorReduceAdd16,                                   U128,           U128                                                            )
 OPCODE(VectorReduceAdd32,                                   U128,           U128                                                            )
 OPCODE(VectorReduceAdd64,                                   U128,           U128                                                            )
+OPCODE(VectorReduceMinMax8,                                 U128,           U128,           U1,             U1                              )
+OPCODE(VectorReduceMinMax16,                                U128,           U128,           U1,             U1                              )
 OPCODE(VectorRotateWholeVectorRight,                        U128,           U128,           U8                                              )
 OPCODE(VectorRoundingHalvingAddS8,                          U128,           U128,           U128                                            )
 OPCODE(VectorRoundingHalvingAddS16,                         U128,           U128,           U128                                            )

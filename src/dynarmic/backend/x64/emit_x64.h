@@ -126,8 +126,13 @@ struct EmitContext {
         return !computed_at_use.empty() && !v.IsImmediate() && std::find(computed_at_use.begin(), computed_at_use.end(), v.GetInst()) != computed_at_use.end();
     }
     /// x86Sim: values in an XMM register that has zeros above them (a U32's or U64's, or the low element that a U128 was loaded for)
-    std::vector<const IR::Inst*> upper_zero;
-    bool IsUpperZero(const IR::Value& v) const { return !v.IsImmediate() && std::find(upper_zero.begin(), upper_zero.end(), v.GetInst()) != upper_zero.end(); }
+    /// ... and from which bit on those are
+    std::vector<std::pair<const IR::Inst*, size_t>> upper_zero;
+    size_t ZerosFrom(const IR::Value& v) const {
+        const auto it = v.IsImmediate() ? upper_zero.end() : std::find_if(upper_zero.begin(), upper_zero.end(), [&](const auto& z) { return z.first == v.GetInst(); });
+        return it == upper_zero.end() ? 128 : it->second;
+    }
+    bool IsUpperZero(const IR::Value& v, size_t from) const { return ZerosFrom(v) <= from; }
     /// x86Sim: loads of 32 or 64 bits that go straight to an XMM register, as all that uses them is the extension to a vector
     std::vector<const IR::Inst*> xmm_loads;
     /// Whether the accesses of the block may have an address of several parts (the condition of FoldAddresses)
@@ -541,7 +546,7 @@ protected:
         std::vector<Link> own_links;
         std::vector<u32> own_pages;
 
-        static u64 Pc(u64 desc) { return desc & ((u64(1) << 56) - 1); }
+        static u64 Pc(u64 desc) { return desc & ((u64(1) << (desc >> 58 & 1 ? 47 : 56)) - 1); }  // (A64::LocationDescriptor::PCBits)
         static bool BlockLess(const Block& a, const Block& b) { return Pc(a.desc) != Pc(b.desc) ? Pc(a.desc) < Pc(b.desc) : a.desc < b.desc; }
         // index of desc's block or n_blocks
         size_t Index(u64 desc) const;

@@ -115,8 +115,13 @@ bool ScalarMinMax(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Sca
     const size_t esize = 8 << size.ZeroExtend();
     const size_t datasize = Q ? 128 : 64;
 
-    // Each step has the smaller or larger ones of two halves in the lower half; what is above that is of no use any more.
     IR::U128 result = v.V(datasize, Vn);
+    if (esize < 32) {
+        const IR::U128 all = Q ? result : v.ir.VectorInterleaveLower(64, result, result);
+        v.V(128, Vd, v.ir.VectorReduceMinMax(esize, all, operation == ScalarMinMaxOperation::Max, sign == Signedness::Signed));
+        return true;
+    }
+    // Each step has the smaller or larger ones of two halves in the lower half; what is above that is of no use any more.
     for (size_t half = datasize / 2; half >= esize; half /= 2) {
         const IR::U128 other = v.ir.VectorExtract(result, result, half);
         if (operation == ScalarMinMaxOperation::Max) {

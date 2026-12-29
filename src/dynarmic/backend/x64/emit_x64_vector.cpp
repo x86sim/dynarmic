@@ -279,9 +279,9 @@ static bool NextReaderIsFP(const BlockOfCode& code, const EmitContext& ctx, IR::
 }
 
 // The low element for a scalar instruction, which does not look at what is above it: the vector's register
-static void DefineLowElement(EmitContext& ctx, IR::Inst* inst, Argument& vector) {
-    if (ctx.IsUpperZero(inst->GetArg(0))) {
-        ctx.upper_zero.push_back(inst);
+static void DefineLowElement(EmitContext& ctx, IR::Inst* inst, Argument& vector, size_t esize) {
+    if (ctx.IsUpperZero(inst->GetArg(0), esize)) {
+        ctx.upper_zero.emplace_back(inst, esize);
     }
     if (vector.IsInXmm()) {
         ctx.reg_alloc.DefineValue(inst, vector);
@@ -296,7 +296,7 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
 
     if (index == 0 && code.HasHostFeature(HostFeature::SSE41) && NextReaderIsFP(code, ctx, inst)) {
-        DefineLowElement(ctx, inst, args[0]);
+        DefineLowElement(ctx, inst, args[0], 32);
         return;
     }
 
@@ -321,7 +321,7 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
 
     if (index == 0) {
         if (NextReaderIsFP(code, ctx, inst)) {
-            DefineLowElement(ctx, inst, args[0]);
+            DefineLowElement(ctx, inst, args[0], 64);
             return;
         }
         const Xbyak::Reg64 dest = ctx.reg_alloc.ScratchGpr().cvt64();
@@ -1045,11 +1045,18 @@ void EmitX64::EmitVectorBroadcastElement16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 4);
 
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.vpshufd(result, source, mcl::bit::replicate_element<2, u8>(index));
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+    const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
     code.pshufd(a, a, mcl::bit::replicate_element<2, u8>(index));
 
     ctx.reg_alloc.DefineValue(inst, a);
@@ -3709,6 +3716,56 @@ void EmitX64::EmitVectorReduceAdd8(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, data);
 }
 
+// phminposuw finds the smallest of eight unsigned 16-bit elements: the others are turned into that by flipping bits
+template<size_t esize>
+static void EmitVectorReduceMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    const bool max = inst->GetArg(1).GetU1(), is_signed = inst->GetArg(2).GetU1();
+    if (!code.HasHostFeature(HostFeature::AVX)) {
+        const auto fallback = [&](auto zero, auto better) {
+            using T = decltype(zero);
+            EmitOneArgumentFallback(code, ctx, inst, [](VectorArray<T>& result, const VectorArray<T>& a) {
+                const T best = *std::max_element(a.begin(), a.end(), [](T x, T y) { return decltype(better){}(y, x); });
+                result = {};
+                result[0] = best;
+            });
+        };
+        const auto of = [&](auto zero) { max ? fallback(zero, std::greater<>{}) : fallback(zero, std::less<>{}); };
+        is_signed ? of(std::conditional_t<esize == 8, s8, s16>{}) : of(std::conditional_t<esize == 8, u8, u16>{});
+        return;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Reg32 found = ctx.reg_alloc.ScratchGpr().cvt32();
+    constexpr u32 sign = u32(1) << (esize - 1);
+    const u32 flip = (max ? sign * 2 - 1 : 0) ^ (is_signed ? sign : 0);
+    if (flip != 0) {
+        code.vpxor(result, source, code.Const(xword, mcl::bit::replicate_element<u64>(esize, flip), mcl::bit::replicate_element<u64>(esize, flip)));
+        source = result;
+    }
+    if constexpr (esize == 8) {  // the smaller ones of the bytes in each word, with zeros above
+        code.vpsrlw(xmm0, source, 8);
+        code.vpminub(result, source, xmm0);
+        source = result;
+    }
+    code.vphminposuw(result, source);
+    code.vpextrw(found, result, 0);
+    if (flip != 0) {
+        code.xor_(found, flip);
+    }
+    code.vmovd(result, found);
+    ctx.reg_alloc.DefineValue(inst, result);
+    ctx.upper_zero.emplace_back(inst, 32);
+}
+
+void EmitX64::EmitVectorReduceMinMax8(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorReduceMinMax<8>(code, ctx, inst);
+}
+
+void EmitX64::EmitVectorReduceMinMax16(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorReduceMinMax<16>(code, ctx, inst);
+}
+
 void EmitX64::EmitVectorReduceAdd16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
@@ -6193,7 +6250,8 @@ void EmitX64::EmitVectorZeroExtend64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorZeroUpper(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (!inst->GetArg(0).IsImmediate() && (inst->GetArg(0).GetInst()->GetOpcode() == IR::Opcode::A64GetD || inst->GetArg(0).GetInst()->GetOpcode() == IR::Opcode::ZeroExtendLongToQuad) && args[0].IsInXmm()) {
+    ctx.upper_zero.emplace_back(inst, std::min<size_t>(ctx.ZerosFrom(inst->GetArg(0)), 64));
+    if (ctx.IsUpperZero(inst->GetArg(0), 64) && args[0].IsInXmm()) {
         ctx.reg_alloc.DefineValue(inst, args[0]);  // it has zeros there
         return;
     }

@@ -6,6 +6,8 @@
  * translate those cases the same way; a differing case is shown in full with `run FILE --case N --dump`.
  *
  *   dynarmic_x86sim_diff gen SEED COUNT FILE         write COUNT random cases (FOCUS=SUBS_imm,CSEL,...: mostly these)
+ *   dynarmic_x86sim_diff loops SEED COUNT FILE       ... in loops that go round a few times, with branches, exits and loops in
+ *                                                    them (compare X86SIM_A64_LOOPS=0 with the default)
  *   dynarmic_x86sim_diff run FILE [options]          one "case hash" line per case
  *     --interp N     interpret a block its first N runs (UserConfig::interpret_threshold; default 0: JIT only)
  *     --pin LIST     pinned guest registers (default 32,0,8; "none": no pinning)
@@ -258,7 +260,80 @@ u32 GenInst(u64 pc) {
     }
 }
 
-void Gen(u64 seed, size_t count, const char* path) {
+// An instruction for a loop: it goes on to the next one, and leaves the loops' counters alone
+u32 GenLoopInst(u64 pc, const std::vector<u32>& counters) {
+    for (;;) {
+        const u32 inst = GenInst(pc);
+        const A64::LocationDescriptor location{pc, {}};
+        IR::Block block{location};
+        A64::TranslateSingleInstruction(block, location, inst);
+        bool good = !block.HasTerminal();
+        for (const auto& i : block) {
+            if (i.GetOpcode() == IR::Opcode::A64SetX || i.GetOpcode() == IR::Opcode::A64SetW) {
+                good &= std::find(counters.begin(), counters.end(), static_cast<u32>(i.GetArg(0).GetA64RegRef())) == counters.end();
+            }
+        }
+        if (good) {
+            return inst;
+        }
+    }
+}
+
+void GenLoops(Case& c) {
+    const u32 outer = RandInt<u32>(0, 28), inner = (outer + RandInt<u32>(1, 28)) % 29;
+    const std::vector<u32> counters{outer, inner};
+    const auto put = [&](u32 inst) { c.insns[c.n++] = inst; };
+    const auto random = [&](u32 n) {
+        for (; n > 0; n--) {
+            put(GenLoopInst(c.pc + 4 * c.n, counters));
+        }
+    };
+    const auto skip = [&](u32 over) {  // a branch over the next instructions
+        const u32 by = over + 1, reg = RandInt<u32>(0, 30);
+        switch (RandInt(0, 3)) {
+        case 0: put(0x3400'0000 | RandInt<u32>(0, 1) << 24 | RandInt<u32>(0, 1) << 31 | by << 5 | reg); break;  // cbz, cbnz
+        default: put(0x5400'0000 | by << 5 | RandInt<u32>(0, 13)); break;
+        }
+    };
+    const auto back = [&](u32 counter, u32 to) {
+        const u32 from = c.n;
+        if (RandInt(0, 1)) {
+            put(0xF100'0400 | counter << 5 | counter);  // subs x, x, #1; b.ne
+            put(0x5400'0001 | (static_cast<u32>(static_cast<s32>(to) - static_cast<s32>(from + 1)) & 0x7FFFF) << 5);
+        } else {
+            put(0xD100'0400 | counter << 5 | counter);  // sub; cbnz
+            put(0xB500'0000 | (static_cast<u32>(static_cast<s32>(to) - static_cast<s32>(from + 1)) & 0x7FFFF) << 5 | counter);
+        }
+    };
+    c.n = 0;
+    random(RandInt<u32>(0, 2));
+    put(0xD280'0000 | RandInt<u32>(1, 30) << 5 | outer);  // movz
+    const u32 head = c.n;
+    random(RandInt<u32>(1, 5));
+    const int shape = RandInt(0, 3);
+    if (shape == 1) {
+        const u32 over = RandInt<u32>(1, 4);
+        skip(over);
+        random(over);
+    } else if (shape == 2) {  // a loop within it
+        put(0xD280'0000 | RandInt<u32>(1, 6) << 5 | inner);
+        const u32 in = c.n;
+        random(RandInt<u32>(1, 5));
+        back(inner, in);
+    } else if (shape == 3) {  // a way out, to behind the loop
+        const u32 rest = RandInt<u32>(1, 6);
+        put(0x5400'0000 | (rest + 3) << 5 | RandInt<u32>(0, 13));
+        random(rest);
+        back(outer, head);
+        random(RandInt<u32>(0, 3));
+        return;
+    }
+    random(RandInt<u32>(0, 6));
+    back(outer, head);
+    random(RandInt<u32>(0, 3));
+}
+
+void Gen(u64 seed, size_t count, const char* path, bool loops) {
     detail::g_rand_int_generator.seed(u32(seed));
     FILE* f = std::fopen(path, "wb");
     for (size_t k = 0; k < count; k++) {
@@ -287,8 +362,12 @@ void Gen(u64 seed, size_t count, const char* path) {
             v[0] = rv[0];
             v[1] = rv[1];
         }
-        for (u32 i = 0; i < c.n; i++) {
-            c.insns[i] = GenInst(c.pc + 4 * i);
+        if (loops) {
+            GenLoops(c);
+        } else {
+            for (u32 i = 0; i < c.n; i++) {
+                c.insns[i] = GenInst(c.pc + 4 * i);
+            }
         }
         c.insns[c.n++] = kSvcEnd;
         c.mem_seed = RandInt<u64>(0, ~u64(0));
@@ -726,8 +805,8 @@ int main(int argc, char** argv) {
         std::printf("%zu\n", sizeof(Case));
         return 0;
     }
-    if (argc >= 5 && std::string(argv[1]) == "gen") {
-        Gen(std::strtoull(argv[2], nullptr, 0), std::strtoull(argv[3], nullptr, 0), argv[4]);
+    if (argc >= 5 && (std::string(argv[1]) == "gen" || std::string(argv[1]) == "loops")) {
+        Gen(std::strtoull(argv[2], nullptr, 0), std::strtoull(argv[3], nullptr, 0), argv[4], std::string(argv[1]) == "loops");
         return 0;
     }
     if (argc >= 4 && std::string(argv[1]) == "one") {  // one FILE HEX...: a sandbox case of these instructions

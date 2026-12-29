@@ -98,6 +98,8 @@ public:
 
     /// Gets the starting location for this basic block.
     LocationDescriptor Location() const;
+    /// x86Sim: the block is one of a loop with a register map of its own (A64::LocationDescriptor::InLoop)
+    void SetLocation(const LocationDescriptor& descriptor) { location = descriptor; }
     /// Gets the end location for this basic block.
     LocationDescriptor EndLocation() const;
     /// Sets the end location for this basic block.

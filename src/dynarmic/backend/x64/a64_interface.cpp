@@ -385,6 +385,12 @@ public:
             }
         }
         emitter.AddThread(jit_state);
+        ResetPinnedRoutines();
+    }
+
+    void ResetPinnedRoutines() {
+        jit_state.store_pinned = emitter.pinned_routines[0];
+        jit_state.load_pinned = emitter.pinned_routines[1];
     }
 
     ~Impl() {
@@ -502,6 +508,7 @@ public:
         if (keep_spill) {
             outer_spill = jit_state.spill;
         }
+        ResetPinnedRoutines();  // (a guest signal handler may have left the ones of a loop there)
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
         if (keep_spill) {
             jit_state.spill = outer_spill;
@@ -623,7 +630,16 @@ public:
         return A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC();
     }
 
-    void LoadPinnedFromHost(const std::array<u64, 16>& host) {
+    void LoadPinnedFromHost(u64 rip, const std::array<u64, 16>& host, const void* xmm) {
+        {
+            std::unique_lock lock{emitter.shared_mutex, std::defer_lock};
+            if (conf.shared_translations) {
+                lock.lock();
+            }
+            if (emitter.LoadLoopRegisters(jit_state, rip, host, xmm)) {
+                return;
+            }
+        }
         conf.pinned_regs.ForEach([&](int guest, int h) {
             if (guest == 32) {
                 jit_state.cpsr_nzcv = static_cast<u32>(host[h]);
@@ -1012,32 +1028,49 @@ private:
             topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;
             topts.side_exit_stop_pc = conf.inline_objc_msgsend;
             topts.split_pairs = !block_of_code.HasHostFeature(HostFeature::AVX);  // (Intel and AMD promise it with AVX)
-            IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, topts);
+            const auto translate = [&](IR::LocationDescriptor location) {
+                IR::Block ir_block = A64::Translate(A64::LocationDescriptor{location}, get_code, topts);
+                Optimize(ir_block);
+                return ir_block;
+            };
+            const A64::LocationDescriptor where{current_location};
+            IR::Block ir_block = translate(where.OutsideLoop());
+            // x86Sim: a loop with a register map of its own (LoopMap): its blocks have locations that say so, and the block that is
+            // asked for is what goes there from everywhere else
+            std::optional<Loop> loop;
+            if (const u64 head = where.LoopHead().value_or(where.PC()); emitter.HasLoopMaps() && !where.SingleStepping() && head >> A64::LocationDescriptor::loop_shift == 0 && emitter.MayHaveLoopMap(head)) {
+                const auto read_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
+                if (const auto back = FindBranchBack(head, read_code)) {
+                    if (where.LoopHead()) {
+                        IR::Block first = translate(where.SetPC(head));
+                        loop = FindLoop(first, *back, conf.pinned_regs, translate);
+                    } else {
+                        loop = FindLoop(ir_block, *back, conf.pinned_regs, translate);
+                    }
+                }
+            }
             if (in_background && unreadable) {
                 return nullptr;  // its own thread translates it, if it still gets there
             }
-            Optimization::PolyfillPass(ir_block, polyfill_options);
-            Optimization::A64CallbackConfigPass(ir_block, conf);
-            Optimization::NamingPass(ir_block);
-            if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
-                Optimization::A64GetSetElimination(ir_block);
-                Optimization::DeadCodeElimination(ir_block);
+            u64 first_pc = where.PC(), last_pc = A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1;
+            if (loop && !where.LoopHead()) {
+                IR::Block entry{current_location};
+                entry.SetEndLocation(where.SetPC(where.PC() + 4));
+                entry.SetTerminal(IR::Term::LinkBlockFast{loop->blocks.front().Location()});
+                ir_block = std::move(entry);
+            } else if (where.LoopHead()) {
+                const auto it = loop ? std::find_if(loop->blocks.begin(), loop->blocks.end(), [&](const IR::Block& b) { return b.Location() == current_location; }) : std::vector<IR::Block>::iterator{};
+                if (loop && it != loop->blocks.end()) {
+                    ir_block = std::move(*it);
+                } else {
+                    loop.reset();  // the code is not what it was: nothing goes there
+                    ir_block.SetLocation(current_location);
+                }
             }
-            if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
-                Optimization::ConstantPropagation(ir_block);
-                Optimization::DeadCodeElimination(ir_block);
+            if (loop) {
+                first_pc = loop->map.head;
+                last_pc = loop->map.end - 1;
             }
-            if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
-                Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
-            }
-            if (conf.link_import_stubs && conf.HasOptimization(OptimizationFlag::ConstProp)) {
-                Optimization::A64StubLinkPass(ir_block, conf.callbacks);
-            }
-            Optimization::IdentityRemovalPass(ir_block);
-#ifndef NDEBUG
-            // x86Sim: a debug check (types, use counts; a std::map per block): ~3% of translating in release
-            Optimization::VerificationPass(ir_block);
-#endif
             const size_t guest_instructions = ir_block.CycleCount();
 
             u64 lock_ns = 0;
@@ -1052,7 +1085,7 @@ private:
                     lock.lock();
                 }
                 if (shared->invalidate_gen != gen_at_miss ||
-                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1)) {
+                    shared->InvalidatedSince(invalidations_at_miss, first_pc, last_pc)) {
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
                     continue;
@@ -1090,7 +1123,14 @@ private:
 
             const auto start_code = block_of_code.getCurr<const u8*>();
             // Emit may re-enter GetBlock via LookupBlock (block linking); recursive_mutex allows that.
-            const CodePtr entrypoint = emitter.Emit(ir_block).entrypoint;
+            const CodePtr entrypoint = emitter.Emit(ir_block, loop ? &loop->map : nullptr).entrypoint;
+            if (loop && !where.LoopHead() && !emitter.aot_successors) {  // (the image builder asks for them)
+                for (IR::Block& b : loop->blocks) {
+                    if (!emitter.GetBasicBlock(b.Location())) {
+                        emitter.Emit(b, &loop->map);
+                    }
+                }
+            }
             timespec t1;
             clock_gettime(CLOCK_MONOTONIC, &t1);
             shared->stats.blocks++;
@@ -1107,6 +1147,31 @@ private:
             LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
             return entrypoint;
         }
+    }
+
+    void Optimize(IR::Block& ir_block) {
+        Optimization::PolyfillPass(ir_block, polyfill_options);
+        Optimization::A64CallbackConfigPass(ir_block, conf);
+        Optimization::NamingPass(ir_block);
+        if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
+            Optimization::A64GetSetElimination(ir_block);
+            Optimization::DeadCodeElimination(ir_block);
+        }
+        if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
+            Optimization::ConstantPropagation(ir_block);
+            Optimization::DeadCodeElimination(ir_block);
+        }
+        if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
+            Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
+        }
+        if (conf.link_import_stubs && conf.HasOptimization(OptimizationFlag::ConstProp)) {
+            Optimization::A64StubLinkPass(ir_block, conf.callbacks);
+        }
+        Optimization::IdentityRemovalPass(ir_block);
+#ifndef NDEBUG
+        // x86Sim: a debug check (types, use counts; a std::map per block): ~3% of translating in release
+        Optimization::VerificationPass(ir_block);
+#endif
     }
 
     void PerformRequestedCacheInvalidation(HaltReason hr) {
@@ -1365,8 +1430,8 @@ std::optional<std::uint64_t> Jit::GuestBlockAtHostAddress(std::uint64_t rip) {
     return impl->GuestBlockAtHostAddress(rip);
 }
 
-void Jit::LoadPinnedFromHost(const std::array<std::uint64_t, 16>& host) {
-    impl->LoadPinnedFromHost(host);
+void Jit::LoadPinnedFromHost(std::uint64_t rip, const std::array<std::uint64_t, 16>& host, const void* xmm) {
+    impl->LoadPinnedFromHost(rip, host, xmm);
 }
 
 void Jit::StorePinnedToHost(std::array<std::uint64_t, 16>& host) const {

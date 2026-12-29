@@ -116,7 +116,7 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    /// x86Sim: a host register that holds a guest register, and that one's offset from r15
+    /// x86Sim: a host register that holds a guest register (in a loop an XMM register too: LoopMap), and that one's offset from r15
     struct Pinned {
         HostLoc loc;
         s32 offset;
@@ -145,7 +145,7 @@ public:
     /// x86Sim: a host register that holds a guest register all the time (not in gpr_order). A read of the guest register
     /// is DefineValue(inst, reg): UseGpr hands out the register itself, everything else copies. Before the guest register
     /// is written, FreePinned moves what is still needed of its old value (beyond the arguments of `args`' instruction).
-    void FreePinned(const Xbyak::Reg64& reg);
+    void FreePinned(const Xbyak::Reg& reg);
     void FreeAllPinned();
     /// x86Sim: a read of a guest register that is not pinned (X0 to X30): the value stays in the JitState, an operand in memory
     /// for whoever can take one, and is loaded when something needs it in a register. Before the guest register is written,
@@ -163,7 +163,9 @@ public:
     void ForgetHomes();
     /// For a value that nothing reads
     void DefineUnread(IR::Inst* inst);
-    bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
+    bool IsIn(const Argument& arg, const Xbyak::Reg& reg) const;
+    /// Of the values in the register: the bits of the widest one
+    size_t WidthIn(const Xbyak::Reg& reg) const;
     /// x86Sim: of two operands that may change places, puts the one first that a UseScratchGpr takes over without a copy
     void OrderForScratch(ArgumentInfo& args) const;
     /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
@@ -253,8 +255,13 @@ private:
         HostLocInfo info;
     };
     std::vector<Borrowed> borrowed;
-    std::optional<HostLoc> Borrow();
-    bool AllLocked() const { return std::all_of(gpr_order.begin(), gpr_order.end(), [this](HostLoc loc) { return LocInfo(loc).IsLocked(); }); }
+    std::optional<HostLoc> Borrow(bool xmm);
+    const std::vector<HostLoc>& OrderOf(HostLoc loc) const { return HostLocIsXMM(loc) ? xmm_order : gpr_order; }
+    bool AllLocked(std::span<const HostLoc> order) const { return std::all_of(order.begin(), order.end(), [this](HostLoc loc) { return LocInfo(loc).IsLocked(); }); }
+    bool MustBorrow(std::span<const HostLoc> desired) const { return !in_host_call && (desired.data() == gpr_order.data() || desired.data() == xmm_order.data()) && AllLocked(desired); }
+    void MakeRoomFor(HostLoc loc);
+    void StorePinned(const Pinned& p);
+    void LoadPinned(const Pinned& p);
 
     std::vector<HostLocInfo> hostloc_info;
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -42,6 +43,8 @@ struct FakeCall {
     int scale = 0;
     s64 disp = 0;
     u64 fixup_rip = 0;
+    // x86Sim: where the access is in a loop with a register map of its own: A64JitState::store_pinned and load_pinned for it
+    std::array<const void*, 2> pinned_routines{};
 };
 #elif defined(MCL_ARCHITECTURE_ARM64)
 struct FakeCall {

@@ -1679,6 +1679,11 @@ U128 IREmitter::VectorReduceAdd(size_t esize, const U128& a) {
     UNREACHABLE();
 }
 
+U128 IREmitter::VectorReduceMinMax(size_t esize, const U128& a, bool max, bool is_signed) {
+    ASSERT(esize == 8 || esize == 16);
+    return Inst<U128>(esize == 8 ? Opcode::VectorReduceMinMax8 : Opcode::VectorReduceMinMax16, a, Imm1(max), Imm1(is_signed));
+}
+
 U128 IREmitter::VectorRotateLeft(size_t esize, const U128& a, u8 amount) {
     ASSERT(amount < esize);
 
