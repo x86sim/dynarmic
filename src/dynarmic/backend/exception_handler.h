@@ -74,6 +74,8 @@ public:
 
     bool SupportsFastmem() const noexcept;
     void SetFastmemCallback(std::function<FakeCall(u64)> cb);
+    /// x86Sim: told of each invalid floating-point operation in the code (A64::HandleNaNTrap; POSIX only)
+    void SetNaNTrapCallback(std::function<void(u64)> cb);
 
 private:
     struct Impl;
@@ -82,5 +84,6 @@ private:
 
 /// x86Sim: true if host_pc lies in a registered JIT code block (POSIX only; async-signal-safe).
 bool IsJitCodeAddress(u64 host_pc);
+void OnNaNTrap(u64 host_pc);
 
 }  // namespace Dynarmic::Backend

@@ -78,6 +78,7 @@ A64EmitContext::A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc,
         : EmitContext(reg_alloc, block), conf(conf) {
     // Any HostCall in this block marks it non-persistable (absolute host fn/this embeds).
     reg_alloc.SetHostCallFlag(&has_host_call);
+    nan_traps = conf.nan_traps && !FPCR().DN();
 }
 
 A64::LocationDescriptor A64EmitContext::Location() const {
@@ -147,6 +148,17 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         OnFastmemFault(rip_);
         return FastmemCallback(rip_);
     });
+    if (conf.nan_traps) {
+        exception_handler.SetNaNTrapCallback([this](u64 rip) {
+            std::unique_lock lock{shared_mutex, std::defer_lock};
+            if (this->conf.shared_translations) {
+                lock.lock();
+            }
+            if ((fault_sites.size() < 65536 || fault_sites.count(rip)) && ++fault_sites[rip] == kTestAfterTraps) {
+                TranslateAgain(rip, nan_test_blocks);
+            }
+        });
+    }
 }
 
 // x86Sim RAM 3: unchecked fastmem faults on an address above 47 bits (Swift's tagged _StringObject pointers,
@@ -159,9 +171,13 @@ void A64EmitX64::OnFastmemFault(u64 rip) {
     if (fault_sites.size() >= 65536 && !fault_sites.count(rip)) {
         return;
     }
-    if (++fault_sites[rip] != kCheckAfterFaults || !FastmemUnchecked(conf)) {
-        return;
+    if (++fault_sites[rip] == kCheckAfterFaults && FastmemUnchecked(conf)) {
+        TranslateAgain(rip, checked_blocks);
     }
+}
+
+// Translates the block that rip is in again when it runs next, as one of `blocks`
+void A64EmitX64::TranslateAgain(u64 rip, tsl::robin_set<u64>& blocks) {
     const std::optional<u64> loc = BlockContaining(rip);
     if (!loc || (conf.inline_objc_msgsend && A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC() == conf.inline_objc_msgsend)) {
         return;
@@ -175,13 +191,13 @@ void A64EmitX64::OnFastmemFault(u64 rip) {
         }
         return;
     }
-    if (!checked_blocks.insert(*loc).second) {
+    if (!blocks.insert(*loc).second) {
         return;
     }
     checked_retranslations++;
     if (static const bool log = std::getenv("X86SIM_A64_CHECKLOG") != nullptr; log) {
-        std::fprintf(stderr, "dynarmic: fastmem site %#llx faulted %llu times: block %#llx retranslated with the address check\n",
-                     (unsigned long long)rip, (unsigned long long)kCheckAfterFaults, (unsigned long long)A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC());
+        std::fprintf(stderr, "dynarmic: site %#llx faulted %llu times: block %#llx retranslated with a check\n",
+                     (unsigned long long)rip, (unsigned long long)fault_sites[rip], (unsigned long long)A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC());
     }
     InvalidateBasicBlocks({IR::LocationDescriptor{*loc}});
     for (const auto& before : JoinedBefore(IR::LocationDescriptor{*loc})) {
@@ -444,6 +460,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     A64EmitContext ctx{conf, reg_alloc, block};
     ctx.pinned_guest_regs = registers.pinned_guest_regs;
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+    const bool masks_traps = ctx.nan_traps && !nan_test_blocks.empty() && nan_test_blocks.count(block.Location().Value());
+    if (masks_traps) {
+        ctx.nan_traps = false;
+    }
     FindComputedAtUse(ctx);
     FoldAddresses(ctx);
     FindPairMoves(ctx);
@@ -514,7 +534,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
         const bool select = op == IR::Opcode::ConditionalSelect32 || op == IR::Opcode::ConditionalSelect64 || op == IR::Opcode::ConditionalSelectNZCV;
         const bool conditional_compare = ctx.ConditionalCompareOf(inst) != nullptr;
         ASSERT(!conditional_compare || flags_before);
-        const bool keeps_flags = select ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) >= 0 : (KeepsHostFlags(ctx, *inst) || conditional_compare);
+        const bool keeps_flags = select ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) >= 0 : conditional_compare || (flags_before && KeepsHostFlags(ctx, *inst));
         host_flags_hold_nzcv = flags_before && (op == IR::Opcode::A64SideExitIf || select || keeps_flags);
         ctx.reg_alloc.preserve_flags = flags_before && keeps_flags;
         // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit (TestBit: CF)
@@ -580,6 +600,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
             return false;
         }();
 
+        const bool masks = masks_traps && op >= IR::Opcode::FPAbs16 && op <= IR::Opcode::FPVectorToUnsignedFixed64;
+        if (masks) {
+            code.EnterStandardASIMD();
+        }
+
         // Call the relevant Emit* member function.
         if (flags_before || !EmitInPlace(ctx, iter)) switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)            \
@@ -601,10 +626,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
             break;
         }
 
+        if (masks) {
+            code.LeaveStandardASIMD();
+        }
         ctx.reg_alloc.EndOfAllocScope();
         ctx.reg_alloc.preserve_flags = false;
         check_bit_flag_only = false;
-        if (flags_of_result == had_flags_of && !(KeepsHostFlags(ctx, *inst))) {
+        if (flags_of_result && flags_of_result == had_flags_of && !KeepsHostFlags(ctx, *inst)) {
             flags_of_result = nullptr;  // neither its own nor kept
         }
         host_flags_hold_nzcv = flags_after || (flags_before && keeps_flags) || load_all_flags;
@@ -681,10 +709,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     if (!terminal_links.empty() || !terminal_cold.empty()) {
         ASSERT(!terminal_links.empty());  // ColdCode finds the rest by them
         code.BeginCold((terminal_links.size() + terminal_cold.size()) * (loop ? 600 : 48));  // (that has EmitLeaveLoop and EmitEnterLoop)
-        for (const auto* part : {&terminal_links, &terminal_cold}) {
-            for (const auto& cold : *part) {
-                cold();
-            }
+        for (const LinkStub& link : terminal_links) {
+            EmitLinkStub(link);
+        }
+        for (const auto& cold : terminal_cold) {
+            cold();
         }
         code.int3();
         code.EndCold();
@@ -880,8 +909,10 @@ bool A64EmitX64::EmitInPlace(A64EmitContext& ctx, IR::Block::iterator it) {
 // The host register of the pinned guest register that `it`'s result is written to soon, for operations that only compute and plain
 // loads: between the two nothing sees the guest's registers (a load's own fault comes first) or uses this one.
 std::optional<HostLoc> A64EmitX64::ResultHint(IR::Block& block, IR::Block::iterator it) const {
-    if (const auto vec = VecHint(block, it)) {
-        return vec;
+    if (in_loop) {
+        if (const auto vec = VecHint(block, it)) {
+            return vec;
+        }
     }
     switch (it->GetOpcode()) {
     case IR::Opcode::A64ReadMemory8:
@@ -945,7 +976,7 @@ static bool OnlyComputesVec(IR::Opcode op) {
 std::optional<HostLoc> A64EmitX64::VecHint(IR::Block& block, IR::Block::iterator it) const {
     const IR::Opcode from = it->GetOpcode();
     const bool load = from == IR::Opcode::A64ReadMemory32 || from == IR::Opcode::A64ReadMemory64 || from == IR::Opcode::A64ReadMemory128;
-    if (!in_loop || (!load && !OnlyComputesVec(from) && from != IR::Opcode::ZeroExtendLongToQuad)) {
+    if (!load && !OnlyComputesVec(from) && from != IR::Opcode::ZeroExtendLongToQuad) {
         return std::nullopt;
     }
     const auto home = [&]() -> std::optional<HostLoc> {
@@ -3690,6 +3721,8 @@ static bool NeedsZerosAbove(const IR::Block& block, const IR::Inst* value) {
             switch (it->GetOpcode()) {
             case IR::Opcode::VectorGetElement32:
             case IR::Opcode::VectorGetElement64:
+            case IR::Opcode::VectorBroadcastElement32:
+            case IR::Opcode::VectorBroadcastElement64:
                 if (it->GetArg(1).GetU8() == 0) {
                     break;
                 }
@@ -4301,20 +4334,23 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     if (op == kJmp) {
         final_jump = FinalJump{emitting, target, start, static_cast<const u8*>(site), 0, 0, false};
     }
-    terminal_links.push_back([this, site, target, within] {
-        const s32 stub = static_cast<s32>(code.getCurr<const u8*>() - reinterpret_cast<const u8*>(site));
-        if (final_jump && final_jump->site == site) {
-            final_jump->stub = stub;
-        }
-        if (within) {
-            EmitLeaveLoop();
-        }
-        code.mov(rax, A64::LocationDescriptor{target}.PC());
-        code.jmp(terminal_handler_store_pc_dispatch);
-        patch_information.Add(target, PatchInformation::REL32, site, stub);
-        const auto bb = GetBasicBlock(target);
-        WriteRel32(site, bb ? bb->entrypoint : nullptr, stub);
-    });
+    terminal_links.push_back({site, target, within});
+}
+
+// Where a link goes as long as there is no code of its target, and the link itself
+void A64EmitX64::EmitLinkStub(const LinkStub& link) {
+    const s32 stub = static_cast<s32>(code.getCurr<const u8*>() - static_cast<const u8*>(link.site));
+    if (final_jump && final_jump->site == link.site) {
+        final_jump->stub = stub;
+    }
+    if (link.within) {
+        EmitLeaveLoop();
+    }
+    code.mov(rax, A64::LocationDescriptor{link.target}.PC());
+    code.jmp(terminal_handler_store_pc_dispatch);
+    patch_information.Add(link.target, PatchInformation::REL32, link.site, stub);
+    const auto bb = GetBasicBlock(link.target);
+    WriteRel32(link.site, bb ? bb->entrypoint : nullptr, stub);
 }
 
 // The host flags of a compare as A64JitState::cpsr_nzcv has them. Uses rax
@@ -4610,7 +4646,12 @@ static std::optional<EmitContext::ConditionalCompare::Otherwise> OtherwiseFor(in
 }
 
 void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
-    std::vector<IR::Inst*> insts;
+    store_flags_to = {};
+    if (std::none_of(ctx.block.begin(), ctx.block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetNZCV; })) {
+        return;
+    }
+    std::vector<IR::Inst*>& insts = insts_scratch;
+    insts.clear();
     std::optional<u64> return_pc;
     for (auto& inst : ctx.block) {
         insts.push_back(&inst);
@@ -4628,7 +4669,6 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
         return false;
     };
     std::optional<bool> unread_after;
-    store_flags_to = {};
 
     // What sets NZCV: insts[set] does, from insts[first] on. A ccmp: its compare, and NZCV selected on the flags before it.
     struct Setter {

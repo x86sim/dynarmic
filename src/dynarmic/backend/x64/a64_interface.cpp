@@ -373,6 +373,8 @@ public:
         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
         jit_state.tpidr_el0_ptr = thread_conf.tpidr_el0;
         jit_state.tpidrro_el0_ptr = thread_conf.tpidrro_el0;
+        jit_state.nan_traps = conf.nan_traps;
+        jit_state.SetFpcr(0);
         if (conf.global_monitor) {
             jit_state.excl_address_ptr = GetExclusiveMonitorAddressPointer(conf.global_monitor, thread_conf.processor_id);
             jit_state.excl_value_ptr = GetExclusiveMonitorValuePointer(conf.global_monitor, thread_conf.processor_id);
@@ -588,6 +590,8 @@ public:
         fresh.excl_value_ptr = jit_state.excl_value_ptr;
         fresh.excl_lock_ptr = jit_state.excl_lock_ptr;
         fresh.excl_addresses_base = jit_state.excl_addresses_base;
+        fresh.nan_traps = jit_state.nan_traps;
+        fresh.SetFpcr(0);
         jit_state = fresh;  // own_excl_* live in jit_state itself, so excl_*_ptr stay valid
     }
 
@@ -1136,8 +1140,11 @@ private:
     }
 
     void Optimize(IR::Block& ir_block) {
-        Optimization::PolyfillPass(ir_block, polyfill_options);
-        Optimization::A64CallbackConfigPass(ir_block, conf);
+        // SHA, vector and data cache operations are all that the first two may change, and most blocks have neither
+        if (std::any_of(ir_block.begin(), ir_block.end(), [](const IR::Inst& i) { return (i.GetOpcode() >= IR::Opcode::SHA1Hash && i.GetOpcode() < IR::Opcode::FPAbs16) || i.GetOpcode() == IR::Opcode::A64DataCacheOperationRaised; })) {
+            Optimization::PolyfillPass(ir_block, polyfill_options);
+            Optimization::A64CallbackConfigPass(ir_block, conf);
+        }
         Optimization::NamingPass(ir_block);
         if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
             Optimization::A64GetSetElimination(ir_block);

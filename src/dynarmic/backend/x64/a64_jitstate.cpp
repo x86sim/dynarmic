@@ -70,6 +70,10 @@ void A64JitState::SetFpcr(u32 value) {
         guest_MXCSR |= (1 << 15);  // SSE Flush to Zero
         guest_MXCSR |= (1 << 6);   // SSE Denormals are Zero
     }
+    if (nan_traps && !mcl::bit::get_bit<25>(value)) {
+        asimd_MXCSR = (asimd_MXCSR & 0x3D) | (guest_MXCSR & ~u32(0x3D));  // for what is not to raise it (A64EmitX64::nan_test_blocks)
+        guest_MXCSR &= ~u32(1 << 7);
+    }
 }
 
 /**

@@ -384,6 +384,26 @@ void FoldZeroExtendXToLong(IR::Inst& inst) {
 }
 }  // Anonymous namespace
 
+static bool IsScalarFP(Op op) {
+    return op >= Op::FPAbs16 && op < Op::FPFixedU16ToSingle;
+}
+
+static bool ReadByScalarFP(const IR::Block& block, const IR::Inst& value) {
+    size_t left = value.UseCount();
+    for (auto it = std::next(IR::Block::const_iterator{value}); left != 0 && it != block.end(); ++it) {
+        for (size_t i = 0; i < it->NumArgs(); i++) {
+            const IR::Value arg = it->GetArg(i);
+            if (!arg.IsImmediate() && arg.GetInst() == &value) {
+                if (IsScalarFP(it->GetOpcode())) {
+                    return true;
+                }
+                left--;
+            }
+        }
+    }
+    return false;
+}
+
 void ConstantPropagation(IR::Block& block) {
     SetValues set;
     for (auto& inst : block) {
@@ -578,6 +598,9 @@ void ConstantPropagation(IR::Block& block) {
                 break;
             }
             IR::Value scalar = v->GetArg(0);
+            if (!scalar.IsImmediate() && !IsScalarFP(scalar.GetInst()->GetOpcode()) && ReadByScalarFP(block, inst)) {
+                break;  // the vector is where it wants it, the scalar is in a general register
+            }
             if (opcode == Op::VectorGetElement32) {
                 if (scalar.IsImmediate() || scalar.GetInst()->GetOpcode() != Op::ZeroExtendWordToLong) {
                     break;

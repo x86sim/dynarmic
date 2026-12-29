@@ -407,7 +407,14 @@ protected:
     // x86Sim: the return location of the call the block being emitted ends in (its PushRSB)
     std::optional<IR::LocationDescriptor> pending_call;
     // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
-    std::vector<std::function<void()>> terminal_links, terminal_cold;
+    struct LinkStub {
+        CodePtr site;
+        IR::LocationDescriptor target;
+        bool within;  // it goes to a block of the same loop (LoopMap)
+    };
+    void EmitLinkStub(const LinkStub& link);
+    std::vector<LinkStub> terminal_links;
+    std::vector<std::function<void()>> terminal_cold;
     static std::pair<const u8*, const u8*> ColdCode(const u8* link_stub);
     void EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDescriptor initial_location, bool is_single_step);
     void EmitCallReturnSite(IR::LocationDescriptor next);
@@ -490,6 +497,9 @@ protected:
     u64 fastmem_faults = 0;
     std::map<u64, u64> fault_sites;
     tsl::robin_set<u64> checked_blocks;
+    // x86Sim: ... and those that look for NaNs, with the exception masked, as one of their instructions raised it often (nan_traps)
+    tsl::robin_set<u64> nan_test_blocks;
+    static constexpr u64 kTestAfterTraps = 256;
     // x86Sim Perf 1d: the image block containing a host address, without a scan of every block (OnFastmemFault).
     // The image's blocks are sorted by guest PC and a library's blocks share a slot of the code, so consecutive groups
     // of kStaticGroup blocks span narrow code ranges: [lo, hi) per group. They come with the mapped .idx (~350 KB for
@@ -507,6 +517,7 @@ protected:
     std::optional<size_t> StaticImageIndexAt(u64 off, bool dead_too);
     size_t checked_retranslations = 0;
     static constexpr u64 kCheckAfterFaults = 8;
+    void TranslateAgain(u64 rip, tsl::robin_set<u64>& blocks);
     void OnFastmemFault(u64 rip);
 public:
     /// x86Sim: the location descriptor of the block (dynamic or static image) whose code contains host address rip.
@@ -541,6 +552,7 @@ protected:
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();
     std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;
+    std::vector<IR::Inst*> insts_scratch;
     std::array<u64, 16> folded_fixups{};
 
     // Memory access helpers

@@ -348,6 +348,10 @@ struct UserConfig {
     /// out-of-line stub, no r13 base (r13 becomes an allocatable register). Ignored when silently_mirror_fastmem.
     bool fastmem_unchecked = false;
 
+    /// x86Sim: x86 makes other NaNs than ARM does. With this the host raises an exception where an operation makes one, and no code
+    /// looks for them. Linux on x86-64 with AVX; the process's signal handlers have to call HandleNaNTrap (nan_trap.h).
+    bool nan_traps = false;
+
     /// Determines if we should use the above fastmem_pointer for exclusive reads and
     /// writes. On x64, dynarmic currently relies on x64 cmpxchg semantics which may not
     /// provide fully accurate emulation.

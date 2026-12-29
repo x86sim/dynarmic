@@ -4,6 +4,9 @@
  */
 
 #include <array>
+#include <bit>
+#include <cstdint>
+#include <utility>
 
 #include <mcl/stdint.hpp>
 
@@ -15,6 +18,14 @@
 #include "dynarmic/ir/value.h"
 
 namespace Dynarmic::Optimization {
+
+// Calls f with each bit that is set, of which none is any more then
+template<typename F>
+static void TakeEach(std::uint64_t& bits, F&& f) {
+    for (std::uint64_t b = std::exchange(bits, 0); b != 0; b &= b - 1) {
+        f(static_cast<size_t>(std::countr_zero(b)));
+    }
+}
 
 void A64GetSetElimination(IR::Block& block) {
     using Iterator = IR::Block::iterator;
@@ -32,7 +43,7 @@ void A64GetSetElimination(IR::Block& block) {
     struct RegisterInfo {
         IR::Value register_value;
         TrackingType tracking_type;
-        bool set_instruction_present = false;
+        bool set_instruction_present = false;  // see pending_set
         Iterator last_set_instruction;
         // A write of a constant that is still pending but for the load `before`: a fault of that one is all that could show it
         Iterator constant_set{};
@@ -40,11 +51,17 @@ void A64GetSetElimination(IR::Block& block) {
         unsigned last_read = 0;  // the name of the last instruction that reads the register
     };
     unsigned last_access = 0;  // ... and of the last guest load or store
+    // The registers that may have set_instruction_present or before: there are few, and every load and store looks at them
+    std::uint64_t pending_set = 0, pending_before = 0;
     std::array<RegisterInfo, 31> reg_info;
     std::array<RegisterInfo, 32> vec_info;
     RegisterInfo sp_info;
     RegisterInfo nzcv_info;
 
+    const auto info_at = [&](size_t i) -> RegisterInfo& { return i < 31 ? reg_info[i] : i == 31 ? sp_info : vec_info[i - 32]; };
+    const auto index_of = [&](const RegisterInfo& info) -> size_t {
+        return &info == &sp_info ? 31 : &info >= reg_info.data() && &info < reg_info.data() + reg_info.size() ? &info - reg_info.data() : 32 + (&info - vec_info.data());
+    };
     const auto do_set = [&](RegisterInfo& info, IR::Value value, Iterator set_inst, TrackingType tracking_type) {
         if (info.set_instruction_present) {
             const bool x = &info >= reg_info.data() && &info < reg_info.data() + reg_info.size(), v = &info >= vec_info.data() && &info < vec_info.data() + vec_info.size();
@@ -63,6 +80,9 @@ void A64GetSetElimination(IR::Block& block) {
         info.tracking_type = tracking_type;
         info.set_instruction_present = true;
         info.last_set_instruction = set_inst;
+        if (&info != &nzcv_info) {
+            pending_set |= std::uint64_t{1} << index_of(info);
+        }
     };
 
     // x86Sim Perf 4: a W write followed by an X read of the same register (or X then W) is answered from the value
@@ -110,16 +130,17 @@ void A64GetSetElimination(IR::Block& block) {
         // new frame (a prologue's sub sp, later replaced by the epilogue's add), and the managed unwinder lost the frame.
         if (inst->IsMemoryReadOrWrite()) {
             last_access = inst->GetName();
-            for (auto& r : reg_info) {
-                r.before = nullptr;
-                if (r.set_instruction_present && (inst->GetOpcode() == IR::Opcode::A64ReadMemory64 || inst->GetOpcode() == IR::Opcode::A64ReadMemory32) && r.last_set_instruction->GetArg(1).IsImmediate()) {
+            TakeEach(pending_before, [&](size_t i) { reg_info[i].before = nullptr; });
+            const bool load = inst->GetOpcode() == IR::Opcode::A64ReadMemory64 || inst->GetOpcode() == IR::Opcode::A64ReadMemory32;
+            TakeEach(pending_set, [&](size_t i) {
+                RegisterInfo& r = info_at(i);
+                if (i < 31 && load && r.set_instruction_present && r.last_set_instruction->GetArg(1).IsImmediate()) {
                     r.constant_set = r.last_set_instruction;
                     r.before = &*inst;
+                    pending_before |= std::uint64_t{1} << i;
                 }
                 r.set_instruction_present = false;
-            }
-            for (auto& r : vec_info) r.set_instruction_present = false;
-            sp_info.set_instruction_present = false;
+            });
             nzcv_info.set_instruction_present = false;
         }
         switch (inst->GetOpcode()) {
@@ -198,12 +219,8 @@ void A64GetSetElimination(IR::Block& block) {
             // x86Sim: a side exit leaves for another block, which reads the guest state from the JIT state: every
             // write before it stays (a later write to the same register no longer replaces it). The values are still
             // known to the instructions after it (the exit not taken).
-            for (auto& r : reg_info) {
-                r.set_instruction_present = false;
-                r.before = nullptr;
-            }
-            for (auto& r : vec_info) r.set_instruction_present = false;
-            sp_info.set_instruction_present = false;
+            TakeEach(pending_before, [&](size_t i) { reg_info[i].before = nullptr; });
+            TakeEach(pending_set, [&](size_t i) { info_at(i).set_instruction_present = false; });
             nzcv_info.set_instruction_present = false;
             last_access = inst->GetName();
             break;

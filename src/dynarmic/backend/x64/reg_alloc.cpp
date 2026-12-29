@@ -169,8 +169,8 @@ void HostLocInfo::AddValue(IR::Inst* inst) {
         values.clear();
     }
     values.push_back(inst);
-    total_uses += inst->UseCount();
-    max_bit_width = std::max(max_bit_width, GetBitWidth(inst->GetType()));
+    total_uses += static_cast<std::uint32_t>(inst->UseCount());
+    max_bit_width = std::max(max_bit_width, static_cast<std::uint8_t>(GetBitWidth(inst->GetType())));
     if (max_bit_width > home_bits) {
         home.reset();
     }
@@ -529,6 +529,29 @@ Xbyak::Reg64 RegAlloc::ResultGpr() {
         return HostLocToReg64(loc);
     }
     return ScratchGpr();
+}
+
+Xbyak::Xmm RegAlloc::ResultXmm(std::initializer_list<Xbyak::Xmm> operands) {
+    const auto take = [this](HostLoc loc) {
+        LocInfo(loc).Overwrite();
+        return HostLocToXmm(loc);
+    };
+    if (result_hint && HostLocIsXMM(*result_hint) && !std::as_const(*this).LocInfo(*result_hint).HasLaterUses()) {
+        return take(*std::exchange(result_hint, std::nullopt));
+    }
+    if (!result_hint) {
+        for (const auto& operand : operands) {
+            const HostLoc loc = LocationOf(operand);
+            const auto& info = std::as_const(*this).LocInfo(loc);
+            if (info.IsScratch()) {
+                return operand;  // a copy for this instruction
+            }
+            if (!IsPinned(loc) && !info.HasLaterUses()) {
+                return take(loc);
+            }
+        }
+    }
+    return ScratchXmm();
 }
 
 void RegAlloc::FreeAllPinned() {
@@ -967,7 +990,7 @@ void RegAlloc::Move(HostLoc to, HostLoc from) {
     LocInfo(to) = std::exchange(LocInfo(from), {});
     if (HostLocIsGuest(from) && HostLocIsGPR(to)) {
         LocInfo(to).home = static_cast<std::uint8_t>(static_cast<size_t>(from) - FirstGuestLoc);
-        LocInfo(to).home_bits = bit_width;
+        LocInfo(to).home_bits = static_cast<std::uint8_t>(bit_width);
     }
 }
 

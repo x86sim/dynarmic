@@ -154,6 +154,14 @@ template<>
     return page + tmp;
 }
 
+/// Whether an access may need its fallback without a fault (require_abort_handling of EmitFastmemVAddr)
+[[maybe_unused]] inline bool ChecksAddress(const A32EmitContext&) {
+    return true;
+}
+[[maybe_unused]] inline bool ChecksAddress(const A64EmitContext& ctx) {
+    return !FastmemUnchecked(ctx.conf) || ctx.checked_memory;
+}
+
 template<typename EmitContext>
 Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
 

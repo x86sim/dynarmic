@@ -300,6 +300,14 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
         return;
     }
 
+    if (code.HasHostFeature(HostFeature::AVX) && NextReaderIsFP(code, ctx, inst)) {
+        const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.vpermilps(result, source, index);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+
     const Xbyak::Reg32 dest = ctx.reg_alloc.ScratchGpr().cvt32();
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -328,6 +336,14 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
         code.movq(dest, source);
         ctx.reg_alloc.DefineValue(inst, dest);
+        return;
+    }
+
+    if (code.HasHostFeature(HostFeature::AVX) && NextReaderIsFP(code, ctx, inst)) {
+        const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.vunpckhpd(result, source, source);
+        ctx.reg_alloc.DefineValue(inst, result);
         return;
     }
 

@@ -17,6 +17,7 @@
  *     --patched      one instruction is another one at first: that is run, then put right and invalidated, and the case is run
  *     --saved        as --image, and saved to a file and loaded from it by a process's other translator: as an image every other
  *                    case, else as a process's own translations
+ *     --nan-tests    code that looks for NaNs (default where the host has AVX: UserConfig::nan_traps)
  *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
  *   dynarmic_x86sim_diff one FILE HEX...             write one sandbox case of these instructions
  *     --case N       only case N;  --from N: cases N and later;  --dump: print the final state instead of its hash
@@ -61,6 +62,7 @@
 #include "dynarmic/frontend/A64/decoder/a64.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 #include "dynarmic/interface/A64/a64.h"
+#include "dynarmic/interface/A64/nan_trap.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/opcodes.h"
@@ -405,6 +407,7 @@ int Run(const char* path, int argc, char** argv) {
     bool checked = false;
     bool shared = false, image = false, saved = false, patched = false;
     A64::PinnedRegisters pin{32, 0, 8};
+    bool nan_traps = __builtin_cpu_supports("avx");
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--interp") {
@@ -413,6 +416,8 @@ int Run(const char* path, int argc, char** argv) {
             only = std::strtol(argv[++i], nullptr, 0);
         } else if (a == "--from") {
             from = std::strtoul(argv[++i], nullptr, 0);
+        } else if (a == "--nan-tests") {
+            nan_traps = false;
         } else if (a == "--shared") {
             shared = true;
         } else if (a == "--image") {
@@ -483,6 +488,10 @@ int Run(const char* path, int argc, char** argv) {
     conf.pinned_regs = pin;
     conf.code_cache_size = 64 << 20;
     conf.shared_translations = shared;
+    conf.nan_traps = nan_traps;
+    if (nan_traps) {
+        A64::InstallNaNTrapHandler();
+    }
     conf.flags_undefined_across_calls = false;  // a case is no program: every final flag counts
     const auto shared_code = shared ? A64::Jit::MakeSharedCode(conf) : nullptr;
     auto jit_ptr = shared ? std::make_unique<A64::Jit>(conf, shared_code) : std::make_unique<A64::Jit>(conf);

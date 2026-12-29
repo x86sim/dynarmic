@@ -70,6 +70,7 @@ struct A64JitState {
     // For internal use (See: BlockOfCode::RunCode)
     u32 guest_MXCSR = 0x00001f80;
     u32 asimd_MXCSR = 0x00009fc0;
+    bool nan_traps = false;  // UserConfig::nan_traps
     volatile u32 halt_reason = 0;
 
     // Exclusive state

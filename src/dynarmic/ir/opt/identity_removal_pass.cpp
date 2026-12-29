@@ -12,23 +12,32 @@
 namespace Dynarmic::Optimization {
 
 void IdentityRemovalPass(IR::Block& block) {
-    std::vector<IR::Inst*> to_invalidate;
+    static thread_local std::vector<IR::Inst*> to_invalidate;  // (one for each block was a tenth of the pass)
+    to_invalidate.clear();
 
     auto iter = block.begin();
     while (iter != block.end()) {
         IR::Inst& inst = *iter;
+        const IR::Opcode op = inst.GetOpcode();
+
+        if (op == IR::Opcode::Void) {
+            iter = block.Instructions().erase(inst);
+            continue;
+        }
 
         const size_t num_args = inst.NumArgs();
         for (size_t i = 0; i < num_args; i++) {
-            while (true) {
-                IR::Value arg = inst.GetArg(i);
-                if (!arg.IsIdentity())
-                    break;
-                inst.SetArg(i, arg.GetInst()->GetArg(0));
+            IR::Value arg = inst.GetArg(i);
+            if (!arg.IsIdentity()) {
+                continue;
             }
+            do {
+                arg = arg.GetInst()->GetArg(0);
+            } while (arg.IsIdentity());
+            inst.SetArg(i, arg);
         }
 
-        if (inst.GetOpcode() == IR::Opcode::Identity || inst.GetOpcode() == IR::Opcode::Void) {
+        if (op == IR::Opcode::Identity) {
             iter = block.Instructions().erase(inst);
             to_invalidate.push_back(&inst);
         } else {

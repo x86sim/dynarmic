@@ -59,22 +59,22 @@ public:
     /// The guest register whose place in the JitState has this value as well (RegAlloc::SetHome), and how many bits of it: what was
     /// loaded as a W register is zero-extended here, but not there
     std::optional<std::uint8_t> home;
-    size_t home_bits = 0;
+    std::uint8_t home_bits = 0;
 
 private:
+    // Value state
+    std::uint8_t max_bit_width = 0;
+    std::vector<IR::Inst*> values;
+
     // Current instruction state
-    size_t is_being_used_count = 0;
     bool is_scratch = false;
     bool is_set_last_use = false;
+    std::uint32_t is_being_used_count = 0;
 
     // Block state
-    size_t current_references = 0;
-    size_t accumulated_uses = 0;
-    size_t total_uses = 0;
-
-    // Value state
-    std::vector<IR::Inst*> values;
-    size_t max_bit_width = 0;
+    std::uint32_t current_references = 0;
+    std::uint32_t accumulated_uses = 0;
+    std::uint32_t total_uses = 0;
 };
 
 struct Argument {
@@ -188,6 +188,9 @@ public:
     /// ScratchGpr for the result of a single host instruction, which reads its operands before it writes: the hinted
     /// register even if it is one of them.
     Xbyak::Reg64 ResultGpr();
+    /// For an instruction that reads its operands before it writes its result: the hinted register or that of an operand, if nothing
+    /// reads what is there any more
+    Xbyak::Xmm ResultXmm(std::initializer_list<Xbyak::Xmm> operands);
 
     Xbyak::Reg64 ScratchGpr();
     Xbyak::Reg64 ScratchGpr(HostLoc desired_location);

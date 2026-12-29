@@ -57,6 +57,7 @@ constexpr u64 f64_min_s16 = 0xc0e0000000000000u;      // -32768 as a double
 constexpr u64 f64_max_s16 = 0x40dfffc000000000u;      // 32767 as a double
 constexpr u64 f64_min_u16 = 0x0000000000000000u;      // 0 as a double
 constexpr u64 f64_max_u16 = 0x40efffe000000000u;      // 65535 as a double
+constexpr u64 f64_min_s32 = 0xc1e0000000000000u;      // -2147483648 as a double
 constexpr u64 f64_max_s32 = 0x41dfffffffc00000u;      // 2147483647 as a double
 constexpr u64 f64_max_u32 = 0x41efffffffe00000u;      // 4294967295 as a double
 constexpr u64 f64_max_s64_lim = 0x43e0000000000000u;  // 2^63 as a double (actual maximum unrepresentable)
@@ -371,6 +372,17 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
     if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;
+    }
+    if (ctx.nan_traps) {
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        if (ctx.IsUpperZero(inst->GetArg(0), fsize)) {
+            ctx.upper_zero.emplace_back(inst, fsize);
+        }
+        const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(args[0]), op2 = ctx.reg_alloc.UseXmm(args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ResultXmm({op1, op2});
+        (code.*ThreeOp<fsize>::Of(inst->GetOpcode()).vex)(result, op1, op2);
+        ctx.reg_alloc.DefineValue(inst, result);
         return;
     }
     std::vector<ScalarStep<fsize>> steps;
@@ -962,7 +974,7 @@ static void EmitFPMulX(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
     SharedLabel end = GenSharedLabel(), nan = GenSharedLabel();
 
-    if (code.HasHostFeature(HostFeature::AVX)) {
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.nan_traps) {
         FCODE(vmuls)(result, op1, op2);
     } else {
         code.movaps(result, op1);
@@ -1521,9 +1533,13 @@ static void EmitFPSqrt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         ctx.upper_zero.emplace_back(inst, fsize);
     }
     const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(args[0]);
-    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Xmm result = ctx.nan_traps ? ctx.reg_alloc.ResultXmm({operand}) : ctx.reg_alloc.ScratchXmm();
     SharedLabel end = GenSharedLabel(), nan = GenSharedLabel();
     FCODE(vsqrts)(result, operand, operand);
+    if (ctx.nan_traps) {
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
     FCODE(ucomis)(result, result);
     code.jp(*nan, code.T_NEAR);
     code.L(*end);
@@ -1875,6 +1891,9 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     ZeroIfNaN<64>(code, src, scratch);
                     code.minsd(src, code.Const(xword, f64_max_s32));
                     // maxsd not required as cvttsd2si results in 0x8000'0000 when out of range
+                    if (ctx.nan_traps) {  // ... but JavaScript has many such numbers
+                        code.maxsd(src, code.Const(xword, f64_min_s32));
+                    }
                     code.cvttsd2si(result.cvt32(), src);  // 32 bit gpr
                 } else {
                     code.pxor(xmm0, xmm0);
@@ -1939,9 +1958,16 @@ void EmitX64::EmitFPDoubleToInt32Modulo(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
     SharedLabel big = GenSharedLabel(), end = GenSharedLabel();
 
-    code.cvttsd2si(result.cvt32(), src);
-    code.cmp(result.cvt32(), 1);
-    code.jo(*big, code.T_NEAR);
+    if (ctx.nan_traps) {  // hashes have many that do not fit: only what 64 bits have no room for raises it
+        code.cvttsd2si(result, src);
+        code.cmp(result, 1);
+        code.jo(*big, code.T_NEAR);
+        code.mov(result.cvt32(), result.cvt32());
+    } else {
+        code.cvttsd2si(result.cvt32(), src);
+        code.cmp(result.cvt32(), 1);
+        code.jo(*big, code.T_NEAR);
+    }
     code.L(*end);
 
     ctx.deferred_emits.emplace_back([=, &code = code] {

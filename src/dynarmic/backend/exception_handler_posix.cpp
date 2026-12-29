@@ -47,6 +47,7 @@ namespace {
 struct CodeBlockInfo {
     u64 code_begin, code_end;
     std::function<FakeCall(u64)> cb;
+    std::function<void(u64)> nan_trap_cb;
 };
 
 class SigHandler {
@@ -55,6 +56,8 @@ public:
     ~SigHandler();
 
     void AddCodeBlock(CodeBlockInfo info);
+    void SetNaNTrapCallback(u64 host_pc, const std::function<void(u64)>& cb);
+    void OnNaNTrap(u64 host_pc);
     void RemoveCodeBlock(u64 host_pc);
 
     bool SupportsFastmem() const { return supports_fast_mem; }
@@ -149,6 +152,20 @@ void SigHandler::AddCodeBlock(CodeBlockInfo cbi) {
     }
     code_block_infos.push_back(cbi);
     PublishRanges(code_block_infos);
+}
+
+void SigHandler::SetNaNTrapCallback(u64 host_pc, const std::function<void(u64)>& cb) {
+    std::lock_guard<std::mutex> guard(code_block_infos_mutex);
+    if (const auto iter = FindCodeBlockInfo(host_pc); iter != code_block_infos.end()) {
+        iter->nan_trap_cb = cb;
+    }
+}
+
+void SigHandler::OnNaNTrap(u64 host_pc) {
+    std::lock_guard<std::mutex> guard(code_block_infos_mutex);
+    if (const auto iter = FindCodeBlockInfo(host_pc); iter != code_block_infos.end() && iter->nan_trap_cb) {
+        iter->nan_trap_cb(host_pc);
+    }
 }
 
 void SigHandler::RemoveCodeBlock(u64 host_pc) {
@@ -336,6 +353,13 @@ struct ExceptionHandler::Impl final {
         }
     }
 
+    void SetNaNTrapCallback(const std::function<void(u64)>& cb) {
+        sig_handler->SetNaNTrapCallback(code_begin, cb);
+        if (extra_end > extra_begin) {
+            sig_handler->SetNaNTrapCallback(extra_begin, cb);
+        }
+    }
+
     ~Impl() {
         sig_handler->RemoveCodeBlock(code_begin);
         if (extra_end > extra_begin) {
@@ -388,6 +412,14 @@ bool ExceptionHandler::SupportsFastmem() const noexcept {
 
 void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)> cb) {
     impl->SetCallback(cb);
+}
+
+void ExceptionHandler::SetNaNTrapCallback(std::function<void(u64)> cb) {
+    impl->SetNaNTrapCallback(cb);
+}
+
+void OnNaNTrap(u64 host_pc) {
+    sig_handler->OnNaNTrap(host_pc);
 }
 
 }  // namespace Dynarmic::Backend

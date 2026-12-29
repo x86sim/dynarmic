@@ -161,21 +161,21 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
-    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
-    bool end_bound = false;
+    const bool checks = ChecksAddress(ctx) || !fastmem_marker || conf.check_halt_on_memory_access;
+    SharedLabel abort = checks ? GenSharedLabel() : nullptr, end = checks ? GenSharedLabel() : nullptr;
+    Xbyak::Label unused;
 
     if (fastmem_marker) {
         // Use fastmem
         bool require_abort_handling = false;
-        const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        const auto src_ptr = EmitFastmemVAddr(code, ctx, abort ? *abort : unused, vaddr, require_abort_handling);
+        ASSERT(checks || !require_abort_handling);
         ASSERT((disp == 0 && !sum) || (!require_abort_handling && !ordered));
 
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, sum ? sum->address : src_ptr + disp, ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
-            code.L(*end);
-            end_bound = true;
             const u64 loc = mcl::bit_cast<u64>(location);
             AddFastmemSite(loc, FastmemPatchInfo{
                 mcl::bit_cast<u64>(code.getCurr()),
@@ -213,7 +213,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
             code.jmp(*end, code.T_NEAR);
         });
     }
-    if (!end_bound) {
+    if (end) {
         code.L(*end);
     }
 
@@ -294,21 +294,21 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
 
     const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
-    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
-    bool end_bound = false;
+    const bool checks = ChecksAddress(ctx) || !fastmem_marker || conf.check_halt_on_memory_access;
+    SharedLabel abort = checks ? GenSharedLabel() : nullptr, end = checks ? GenSharedLabel() : nullptr;
+    Xbyak::Label unused;
 
     if (fastmem_marker) {
         // Use fastmem
         bool require_abort_handling = false;
-        const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        const auto dest_ptr = EmitFastmemVAddr(code, ctx, abort ? *abort : unused, vaddr, require_abort_handling);
+        ASSERT(checks || !require_abort_handling);
         ASSERT((disp == 0 && !sum) || (!require_abort_handling && !ordered));
 
         const auto location = EmitWriteMemoryMov<bitsize>(code, sum ? sum->address : dest_ptr + disp, value_idx, ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
-            code.L(*end);
-            end_bound = true;
             const u64 loc = mcl::bit_cast<u64>(location);
             AddFastmemSite(loc, FastmemPatchInfo{
                 mcl::bit_cast<u64>(code.getCurr()),
@@ -346,7 +346,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             code.jmp(*end, code.T_NEAR);
         });
     }
-    if (!end_bound) {
+    if (end) {
         code.L(*end);
     }
 }
@@ -499,7 +499,9 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
 
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
     if (fastmem_marker) {
-        SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
+        const bool checks = ChecksAddress(ctx);
+        SharedLabel abort = checks ? GenSharedLabel() : nullptr, end = checks ? GenSharedLabel() : nullptr;
+        Xbyak::Label unused;
         bool require_abort_handling = false;
 
         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
@@ -515,9 +517,8 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
             fastmem_recompile_markers.emplace(loc, *fastmem_marker);
         }
 
-        code.L(*end);
-
         if (require_abort_handling) {
+            code.L(*end);
             ctx.deferred_emits.emplace_back([=, this] {
                 code.L(*abort);
                 CallFallback(wrapped_fn);
