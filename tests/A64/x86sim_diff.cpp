@@ -14,6 +14,8 @@
  *     --disasm       print the host code of each case's blocks
  *     --shared       shared translations (as libarm64jit; default: a thread's own)
  *     --image        translate every block ahead, in the order and layout of the AOT image builder (with --shared)
+ *     --saved        as --image, and saved to a file and loaded from it by a process's other translator: as an image every other
+ *                    case, else as a process's own translations
  *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
  *   dynarmic_x86sim_diff one FILE HEX...             write one sandbox case of these instructions
  *     --case N       only case N;  --from N: cases N and later;  --dump: print the final state instead of its hash
@@ -386,7 +388,7 @@ int Run(const char* path, int argc, char** argv) {
     bool dump = false;
     bool disasm = false;
     bool checked = false;
-    bool shared = false, image = false;
+    bool shared = false, image = false, saved = false;
     A64::PinnedRegisters pin{32, 0, 8};
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
@@ -400,6 +402,8 @@ int Run(const char* path, int argc, char** argv) {
             shared = true;
         } else if (a == "--image") {
             shared = image = true;
+        } else if (a == "--saved") {
+            shared = image = saved = true;
         } else if (a == "--checked") {
             checked = true;
         } else if (a == "--disasm") {
@@ -465,8 +469,8 @@ int Run(const char* path, int argc, char** argv) {
     conf.flags_undefined_across_calls = false;  // a case is no program: every final flag counts
     const auto shared_code = shared ? A64::Jit::MakeSharedCode(conf) : nullptr;
     auto jit_ptr = shared ? std::make_unique<A64::Jit>(conf, shared_code) : std::make_unique<A64::Jit>(conf);
-    A64::Jit& jit = *jit_ptr;
-    env.jit = &jit;
+    std::atomic<A64::Jit*> running_jit{jit_ptr.get()};
+    const std::string saved_file = "/dev/shm/x86sim_diff." + std::to_string(getpid());
 
     std::atomic<u64> running{~u64(0)};
     std::atomic<bool> done{false};
@@ -479,7 +483,7 @@ int Run(const char* path, int argc, char** argv) {
             same = (r == last && r != ~u64(0)) ? same + 1 : 0;
             last = r;
             if (same >= 4) {
-                jit.HaltExecution(HaltReason::UserDefined2);
+                running_jit.load()->HaltExecution(HaltReason::UserDefined2);
                 same = 0;
             }
         }
@@ -501,7 +505,30 @@ int Run(const char* path, int argc, char** argv) {
         for (size_t i = 0; i < 32; i++) {
             vecs[i] = {c.vecs[i][0], c.vecs[i][1]};
         }
-        jit.ClearCache();
+        jit_ptr->ClearCache();
+        if (image) {
+            std::vector<u64> work{A64::LocationDescriptor{c.pc, FP::FPCR{c.fpcr}}.UniqueHash()};
+            for (size_t blocks = 0; !work.empty() && blocks < 64;) {
+                const u64 location = work.back();
+                work.pop_back();
+                blocks += jit_ptr->PretranslateCollect(location, work);
+            }
+        }
+        std::shared_ptr<A64::Jit::SharedCode> other_code;
+        std::unique_ptr<A64::Jit> other_jit;
+        if (saved) {
+            const u8 uuid[16]{};
+            const u64 lo = c.pc & ~u64(0xFFF), hi = c.pc + 4 * c.n;
+            other_code = A64::Jit::MakeSharedCode(conf);
+            other_jit = std::make_unique<A64::Jit>(conf, other_code);
+            if (A64::Jit::SavePersistentCache(*shared_code, saved_file, uuid, 1, lo, hi) != 0) {
+                A64::Jit::LoadPersistentCache(*other_code, saved_file, uuid, 1, lo, hi, k % 2 != 0);
+            }
+            std::remove(saved_file.c_str());
+        }
+        A64::Jit& jit = saved ? *other_jit : *jit_ptr;
+        env.jit = &jit;
+        running_jit = &jit;
         jit.ClearExclusiveState();
         jit.SetRegisters(regs);
         jit.SetVectors(vecs);
@@ -510,18 +537,11 @@ int Run(const char* path, int argc, char** argv) {
         jit.SetPstate(c.pstate);
         jit.SetFpcr(c.fpcr);
         jit.SetFpsr(0);
-        if (image) {
-            std::vector<u64> work{A64::LocationDescriptor{c.pc, FP::FPCR{c.fpcr}}.UniqueHash()};
-            for (size_t blocks = 0; !work.empty() && blocks < 64;) {
-                const u64 location = work.back();
-                work.pop_back();
-                blocks += jit.PretranslateCollect(location, work);
-            }
-        }
         tpidr = 0x1111;
         running = k;
         const HaltReason hr = jit.Run();
         running = ~u64(0);
+        running_jit = jit_ptr.get();
         if (disasm) {
             jit.DumpDisassembly();
         }

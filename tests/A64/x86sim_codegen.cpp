@@ -738,9 +738,9 @@ TEST_CASE("x86Sim: a loop with a register map of its own, in which every access 
     const std::string file = "x86sim_codegen_loop." + std::to_string(getpid());
     const std::array<u8, 16> uuid{};
     const u64 lo = kCode, hi = kCode + 0x1000;
-    // 1: ldr x22, [x21], #8; add x23, x23, x22; cbz x23, 2f; eor x24, x24, x23; str x24, [x25], #8; add v20.2d, v20.2d, v21.2d;
+    // 1: ldr x22, [x21], #8; add x23, x23, x22; cbz x23, 2f; eor x15, x15, x23; str x15, [x25], #8; add v20.2d, v20.2d, v21.2d;
     //    subs x26, x26, #1; b.ne 1b; 2: svc
-    const std::vector<u32> code{0xF84086B6, 0x8B1602F7, 0xB40000D7, 0xCA170318, 0xF8008738, 0x4EF58694, 0xF100075A, 0x54FFFF21, kSvc};
+    const std::vector<u32> code{0xF84086B6, 0x8B1602F7, 0xB40000D7, 0xCA1701EF, 0xF800872F, 0x4EF58694, 0xF100075A, 0x54FFFF21, kSvc};
     for (const From from : {From::Live, From::Image, From::Own}) {
         CAPTURE(static_cast<int>(from));
         const auto program = [&](Phone& phone) {
@@ -807,7 +807,7 @@ TEST_CASE("x86Sim: a loop with a register map of its own, in which every access 
                 if (r[23] == 0) {
                     break;
                 }
-                r[24] ^= r[23];
+                r[15] ^= r[23];
                 seen(25);
                 r[25] += 8;
                 v20 = {v20[0] + v21[0], v20[1] + v21[1]};

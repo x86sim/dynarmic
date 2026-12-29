@@ -1315,8 +1315,36 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             all_blocks.push_back({IR::LocationDescriptor{b.desc}, BlockDescriptor{static_image.code_begin + b.off, b.size, 1}});
         }
     }
+    // A block that goes into a loop with a map of its own is no use without the loop's first block, and worse: the dispatcher, where a
+    // missing one leads, finds blocks by the PC, and that is where it came from.
+    std::map<u64, u64> goes_into_loop;  // where such a jump is: the block that it goes to
+    const auto note_entry = [&](u64 target, PatchInformation::Kind kind, CodePtr site, s32) {
+        const A64::LocationDescriptor desc{IR::LocationDescriptor{target}};
+        if (kind != PatchInformation::FLAGS_PAGE && desc.LoopHead() == desc.PC()) {
+            goes_into_loop.emplace(reinterpret_cast<u64>(site), target);
+        }
+    };
+    patch_information.ForEach(note_entry);
+    for (size_t i = 0; static_image.active && i < static_image.n_links; i++) {
+        const auto& l = static_image.links[i];
+        if (l.Kind() != PatchInformation::FLAGS_PAGE) {
+            note_entry(l.target, l.Kind(), static_image.code_begin + l.site_off, 0);
+        }
+    }
+    std::unordered_set<u64> persistable_heads;
     for (const auto& [loc, bd] : all_blocks) {
-        if (!bd.persistable) {
+        const u64 at = reinterpret_cast<u64>(bd.entrypoint);
+        if (const A64::LocationDescriptor desc{loc}; bd.persistable && desc.LoopHead() == desc.PC() && at >= begin_u + base_off && at + bd.size <= end_u) {
+            persistable_heads.insert(loc.Value());
+        }
+    }
+    const auto lacks_its_loop = [&](IR::LocationDescriptor loc, const BlockDescriptor& bd) {
+        const u64 at = reinterpret_cast<u64>(bd.entrypoint);
+        const auto it = goes_into_loop.lower_bound(at);
+        return !A64::LocationDescriptor{loc}.LoopHead() && it != goes_into_loop.end() && it->first < at + bd.size && !persistable_heads.count(it->second);
+    };
+    for (const auto& [loc, bd] : all_blocks) {
+        if (!bd.persistable || lacks_its_loop(loc, bd)) {
             continue;
         }
         const PersistEntry e{loc.Value(), bd.entrypoint, bd.size};
@@ -2935,7 +2963,8 @@ bool A64EmitX64::HasLoopMaps() const {
     static const bool enabled = [] { const char* e = std::getenv("X86SIM_A64_LOOPS"); return !e || std::atoi(e) != 0; }();
     return enabled && conf.shared_translations && FastmemUnchecked(conf) && exception_handler.SupportsFastmem() && conf.pinned_regs.size() == A64::PinnedRegisters::kMost &&
            conf.HasOptimization(OptimizationFlag::BlockLinking) && code.HostCallStack() && code.HasHostFeature(HostFeature::AVX) && !conf.enable_cycle_counting &&
-           !conf.check_halt_on_memory_access && !conf.page_table && do_not_fastmem.empty();
+           !conf.check_halt_on_memory_access && !conf.page_table &&
+           !conf.recompile_on_fastmem_failure && !conf.recompile_on_exclusive_fastmem_failure;  // those take single blocks away: see SaveChunk
 }
 
 // The registers of the loop in place of those that are there elsewhere, and back. Moves alone: the host flags stay.
@@ -3022,6 +3051,14 @@ void A64EmitX64::EmitLoopRoutines() {
     code.int3();
 }
 
+// Of an instruction's ModRM byte, where REX.B or VEX.B makes its base r15: that there is no index, and the bytes of the displacement
+static constexpr bool IsR15Relative(u8 modrm) {
+    return (modrm & 7) == 7 && modrm >> 6 != 3;
+}
+static constexpr size_t DisplacementSize(u8 modrm) {
+    return modrm >> 6 == 0 ? 0 : modrm >> 6 == 1 ? 1 : 4;
+}
+
 std::array<const void*, 2> A64EmitX64::LoopRoutines(u64 rip) {
     const auto of = [](const u8* end) {
         u16 store, load;
@@ -3052,8 +3089,10 @@ bool A64EmitX64::LoadLoopRegisters(A64JitState& state, u64 rip, const std::array
     }
     u8* const r15_points_to = reinterpret_cast<u8*>(&state) + A64JitState::kR15Bias;
     const auto displacement = [](const u8* modrm) {
-        s32 disp = static_cast<s8>(modrm[1]);
-        if (*modrm >> 6 == 2) {
+        s32 disp = 0;
+        if (const size_t size = DisplacementSize(*modrm); size == 1) {
+            disp = static_cast<s8>(modrm[1]);
+        } else if (size == 4) {
             std::memcpy(&disp, modrm + 1, 4);
         }
         return disp;
@@ -3062,11 +3101,11 @@ bool A64EmitX64::LoadLoopRegisters(A64JitState& state, u64 rip, const std::array
         if (*p == 0xC4) {  // vmovaps [r15 + disp], xmm
             const size_t reg = (p[3] >> 3 & 7) | (p[1] & 0x80 ? 0 : 8);
             std::memcpy(r15_points_to + displacement(p + 4), static_cast<const u8*>(xmm) + 16 * reg, 16);
-            p += 4 + (p[4] >> 6 == 2 ? 5 : 2);
+            p += 5 + DisplacementSize(p[4]);
         } else {  // mov [r15 + disp], r64
             const size_t reg = (p[2] >> 3 & 7) | (p[0] & 4 ? 8 : 0);
             std::memcpy(r15_points_to + displacement(p + 2), &host[reg], 8);
-            p += 2 + (p[2] >> 6 == 2 ? 5 : 2);
+            p += 3 + DisplacementSize(p[2]);
         }
     }
     return true;
@@ -4221,10 +4260,10 @@ std::pair<const u8*, const u8*> A64EmitX64::ColdCode(const u8* link_stub) {
             p += 2;
         } else if ((w & 0xFFFF) == 0xB848) {  // mov rax, imm64
             p += 10;
-        } else if ((p[0] == 0x49 || p[0] == 0x4D) && (p[1] == 0x89 || p[1] == 0x8B) && ((p[2] & 0xC7) == 0x47 || (p[2] & 0xC7) == 0x87)) {  // mov [r15 + disp], r64 and back
-            p += (p[2] & 0x80) != 0 ? 7 : 4;
-        } else if (p[0] == 0xC4 && (p[3] == 0x28 || p[3] == 0x29) && ((p[4] & 0xC7) == 0x47 || (p[4] & 0xC7) == 0x87)) {  // vmovaps [r15 + disp], xmm and back
-            p += (p[4] & 0x80) != 0 ? 9 : 6;
+        } else if ((p[0] == 0x49 || p[0] == 0x4D) && (p[1] == 0x89 || p[1] == 0x8B) && IsR15Relative(p[2])) {  // mov [r15 + disp], r64 and back
+            p += 3 + DisplacementSize(p[2]);
+        } else if (p[0] == 0xC4 && (p[3] == 0x28 || p[3] == 0x29) && IsR15Relative(p[4])) {  // vmovaps [r15 + disp], xmm and back
+            p += 5 + DisplacementSize(p[4]);
         } else if (w == 0xC0C748 || w == 0x058D48) {  // mov rax, simm32; lea rax, [rip + disp32]
             p += 7;
         } else {
