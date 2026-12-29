@@ -56,8 +56,10 @@ public:
 
     void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const;
 
-    /// The guest register whose place in the JitState has this value as well (RegAlloc::SetHome)
+    /// The guest register whose place in the JitState has this value as well (RegAlloc::SetHome), and how many bits of it: what was
+    /// loaded as a W register is zero-extended here, but not there
     std::optional<std::uint8_t> home;
+    size_t home_bits = 0;
 
 private:
     // Current instruction state
@@ -159,7 +161,11 @@ public:
     bool IsStoredIn(const Argument& arg, size_t guest) const;
     bool IsStoredIn(const IR::Inst* value, size_t guest) const { return ValueLocation(value) == HostLocGuest(guest); }
     /// reg's value was just stored to the guest register's place: when it has to make room it goes there, without a store
-    void SetHome(const Xbyak::Reg64& reg, size_t guest) { LocInfo(static_cast<HostLoc>(reg.getIdx())).home = static_cast<std::uint8_t>(guest); }
+    void SetHome(const Xbyak::Reg64& reg, size_t guest) {
+        HostLocInfo& info = LocInfo(static_cast<HostLoc>(reg.getIdx()));
+        info.home = static_cast<std::uint8_t>(guest);
+        info.home_bits = 64;
+    }
     void ForgetHome(size_t guest);
     void ForgetHomes();
     /// For a value that nothing reads

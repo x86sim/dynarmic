@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -470,7 +471,7 @@ int Run(const char* path, int argc, char** argv) {
     const auto shared_code = shared ? A64::Jit::MakeSharedCode(conf) : nullptr;
     auto jit_ptr = shared ? std::make_unique<A64::Jit>(conf, shared_code) : std::make_unique<A64::Jit>(conf);
     std::atomic<A64::Jit*> running_jit{jit_ptr.get()};
-    const std::string saved_file = "/dev/shm/x86sim_diff." + std::to_string(getpid());
+    const std::string saved_file = "/dev/shm/x86sim_diff." + std::to_string(getpid()) + ".";
 
     std::atomic<u64> running{~u64(0)};
     std::atomic<bool> done{false};
@@ -524,7 +525,12 @@ int Run(const char* path, int argc, char** argv) {
             if (A64::Jit::SavePersistentCache(*shared_code, saved_file, uuid, 1, lo, hi) != 0) {
                 A64::Jit::LoadPersistentCache(*other_code, saved_file, uuid, 1, lo, hi, k % 2 != 0);
             }
-            std::remove(saved_file.c_str());
+            for (const auto& f : std::filesystem::directory_iterator("/dev/shm")) {  // the image, and what comes with one that is mapped (setarch -R)
+                if (f.path().string().starts_with(saved_file)) {
+                    std::error_code ec;
+                    std::filesystem::remove(f.path(), ec);
+                }
+            }
         }
         A64::Jit& jit = saved ? *other_jit : *jit_ptr;
         env.jit = &jit;

@@ -843,3 +843,16 @@ TEST_CASE("x86Sim: an exclusive store in a block with address checks", "[a64][x8
         CHECK(phone.env.Registers() == r);
     }
 }
+
+// A W register's value is loaded from the 64 bits of its X register's place, and may be taken from there again, but not once it is
+// used as the X register that a write of a W register makes of it.
+TEST_CASE("x86Sim: a W register without a host register, written to another and compared as that one's X", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {0x2A0303F3, 0xEB13003F, 0xB7000063, 0x9A9F27E5, kSvc, 0x9A9F27E5, kSvc};  // mov w19, w3; cmp x1, x19; tbnz x3, #32, 1f; cset x5, lo; svc; 1: the same
+    phone.Start();
+    phone.jit->SetRegister(1, 206);
+    phone.jit->SetRegister(3, 0x1'0000'00CE);
+    phone.Run(kCode);
+    CHECK(phone.jit->GetRegister(19) == 206);
+    CHECK(phone.jit->GetRegister(5) == 0);
+}

@@ -171,6 +171,9 @@ void HostLocInfo::AddValue(IR::Inst* inst) {
     values.push_back(inst);
     total_uses += inst->UseCount();
     max_bit_width = std::max(max_bit_width, GetBitWidth(inst->GetType()));
+    if (max_bit_width > home_bits) {
+        home.reset();
+    }
 }
 
 void HostLocInfo::EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const {
@@ -964,6 +967,7 @@ void RegAlloc::Move(HostLoc to, HostLoc from) {
     LocInfo(to) = std::exchange(LocInfo(from), {});
     if (HostLocIsGuest(from) && HostLocIsGPR(to)) {
         LocInfo(to).home = static_cast<std::uint8_t>(static_cast<size_t>(from) - FirstGuestLoc);
+        LocInfo(to).home_bits = bit_width;
     }
 }
 

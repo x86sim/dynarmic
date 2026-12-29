@@ -660,10 +660,14 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     if (!ctx.deferred_emits.empty()) {
         code.int3();  // Load 1: the guard after deferred code only when there is some (one int3 already ends the terminal)
     }
-    for (auto& exit : exits) {
-        exit();
+    if (!exits.empty()) {
+        for (auto& exit : exits) {
+            exit();
+        }
+        exits.clear();
+        code.int3();
+        final_jump.reset();  // the last jump is one of these
     }
-    exits.clear();
     if (in_loop) {
         EmitLoopRoutines();
         loop_code[reinterpret_cast<u64>(entrypoint)] = static_cast<u32>(code.getCurr() - entrypoint);
