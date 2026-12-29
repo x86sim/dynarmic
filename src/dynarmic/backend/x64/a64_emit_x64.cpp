@@ -371,6 +371,33 @@ bool A64EmitX64::KeepsHostFlags(const A64EmitContext& ctx, const IR::Inst& inst)
     }
 }
 
+// What the register allocator works with, by `pins` and in a loop with a map of its own by that
+A64EmitX64::Registers A64EmitX64::RegistersFor(const LoopMap* map) const {
+    Registers r;
+    r.gprs = any_gpr;
+    r.xmms = any_xmm;
+    if (conf.page_table) {
+        std::erase(r.gprs, HostLoc::R14);
+    }
+    if (conf.fastmem_pointer && !FastmemUnchecked(conf)) {
+        std::erase(r.gprs, HostLoc::R13);
+    }
+    pins.ForEach([&](int guest, int host) {
+        std::erase(r.gprs, static_cast<HostLoc>(host));
+        if (guest <= 31) {
+            r.pinned.push_back({static_cast<HostLoc>(host), static_cast<s32>(GuestRegOffset(guest))});
+            r.pinned_guest_regs |= 1u << guest;
+        }
+    });
+    for (int i = 0; map && i < 16; i++) {
+        if (const int vec = map->v[static_cast<size_t>(i)]; vec != LoopMap::kNoVec) {
+            r.pinned.push_back({HostLocXmmIdx(i), static_cast<s32>(JSO(vec) + 16 * vec)});
+            std::erase(r.xmms, HostLocXmmIdx(i));
+        }
+    }
+    return r;
+}
+
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* map) {
     loop = map;
     in_loop = A64::LocationDescriptor{block.Location()}.LoopHead().has_value() && map;
@@ -405,40 +432,14 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
         code.DisableWriting();
     };
 
-    const std::vector<HostLoc> gpr_order = [this] {
-        std::vector<HostLoc> gprs{any_gpr};
-        if (conf.page_table) {
-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R14));
-        }
-        if (conf.fastmem_pointer && !FastmemUnchecked(conf)) {
-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R13));
-        }
-        pins.ForEach([&](int, int host) { std::erase(gprs, static_cast<HostLoc>(host)); });
-        return gprs;
-    }();
-    std::vector<HostLoc> xmm_order{any_xmm};
-    std::vector<RegAlloc::Pinned> pinned;
-    u32 pinned_guest_regs = 0;
-    pins.ForEach([&](int guest, int host) {
-        if (guest <= 31) {
-            pinned.push_back({static_cast<HostLoc>(host), static_cast<s32>(GuestRegOffset(guest))});
-            pinned_guest_regs |= 1u << guest;
-        }
-    });
-
-    for (int i = 0; in_loop && i < 16; i++) {
-        if (const int vec = map->v[static_cast<size_t>(i)]; vec != LoopMap::kNoVec) {
-            pinned.push_back({HostLocXmmIdx(i), static_cast<s32>(JSO(vec) + 16 * vec)});
-            std::erase(xmm_order, HostLocXmmIdx(i));
-        }
-    }
-
-    RegAlloc reg_alloc{code, gpr_order, xmm_order, pinned};
+    const Registers own = in_loop ? RegistersFor(map) : Registers{};
+    const Registers& registers = in_loop ? own : registers_outside;
+    RegAlloc reg_alloc{code, registers.gprs, registers.xmms, registers.pinned, locations};
     if (const auto p = PinnedHost(32)) {
         nzcv_pinned = p->cvt32();
     }
     A64EmitContext ctx{conf, reg_alloc, block};
-    ctx.pinned_guest_regs = pinned_guest_regs;
+    ctx.pinned_guest_regs = registers.pinned_guest_regs;
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
     FindComputedAtUse(ctx);
     FoldAddresses(ctx);

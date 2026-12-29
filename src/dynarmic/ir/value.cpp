@@ -85,23 +85,6 @@ Value Value::EmptyNZCVImmediateMarker() {
     return result;
 }
 
-// (type == Type::Opaque for all three: value.h)
-bool Value::IsIdentitySlow() const {
-    return inner.inst->GetOpcode() == Opcode::Identity;
-}
-
-bool Value::IsImmediateSlow() const {
-    if (inner.inst->GetOpcode() == Opcode::Identity)
-        return inner.inst->GetArg(0).IsImmediate();
-    return false;
-}
-
-Type Value::GetTypeSlow() const {
-    if (inner.inst->GetOpcode() == Opcode::Identity)
-        return inner.inst->GetArg(0).GetType();
-    return inner.inst->GetType();
-}
-
 A32::Reg Value::GetA32RegRef() const {
     ASSERT(type == Type::A32Reg);
     return inner.imm_a32regref;
@@ -120,11 +103,6 @@ A64::Reg Value::GetA64RegRef() const {
 A64::Vec Value::GetA64VecRef() const {
     ASSERT(type == Type::A64Vec);
     return inner.imm_a64vecref;
-}
-
-Inst* Value::GetInst() const {
-    ASSERT(type == Type::Opaque);
-    return inner.inst;
 }
 
 Inst* Value::GetInstRecursive() const {

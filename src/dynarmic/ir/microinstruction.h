@@ -7,14 +7,15 @@
 
 #include <array>
 
+#include <mcl/assert.hpp>
 #include <mcl/container/intrusive_list.hpp>
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/value.h"
 
 namespace Dynarmic::IR {
 
-enum class Opcode;
 enum class Type;
 
 constexpr size_t max_arg_count = 4;
@@ -133,7 +134,14 @@ public:
     /// Get the number of arguments this instruction has.
     size_t NumArgs() const;
 
-    Value GetArg(size_t index) const;
+    // x86Sim: this one's checks and SetArg's are for debug builds alone (mcl's DEBUG_ASSERT works out its expression in all of them):
+    // several million calls per boot while translating, and they only ever catch translator bugs
+    Value GetArg(size_t index) const {
+#ifndef NDEBUG
+        CheckArg(index);
+#endif
+        return args[index];
+    }
     void SetArg(size_t index, Value value);
 
     void Invalidate();
@@ -158,8 +166,14 @@ public:
     void SetHome(std::uint8_t reg) { home = reg; }
 
 private:
-    void Use(const Value& value);
-    void UndoUse(const Value& value);
+    friend class Value;
+
+#ifndef NDEBUG
+    void CheckArg(size_t index) const;
+#endif
+    [[gnu::noinline]] bool IsImmediateIdentity() const;
+    void Use(Inst* value);
+    void UndoUse(Inst* value);
 
     Opcode op;
     unsigned use_count = 0;
@@ -171,5 +185,30 @@ private:
     // Linked list of pseudooperations associated with this instruction.
     Inst* next_pseudoop = nullptr;
 };
+
+// x86Sim: these run millions of times per boot while translating. None takes a Value's address, so one that is passed by value
+// stays in registers.
+inline bool Value::IsIdentity() const {
+    return type == Type::Opaque && inner.inst->op == Opcode::Identity;
+}
+
+inline Inst* Value::GetInst() const {
+    ASSERT(type == Type::Opaque);
+    return inner.inst;
+}
+
+inline bool Value::IsImmediate() const {
+    if (type != Type::Opaque) {
+        return true;
+    }
+    return inner.inst->op == Opcode::Identity && inner.inst->IsImmediateIdentity();
+}
+
+inline Type Value::GetType() const {
+    if (type != Type::Opaque) {
+        return type;
+    }
+    return inner.inst->GetType();
+}
 
 }  // namespace Dynarmic::IR

@@ -54,21 +54,21 @@ static const std::array opcode_info{
 
 }  // namespace OpcodeInfo
 
+static constexpr std::array type_of{
+#define OPCODE(name, type, ...) OpcodeInfo::type,
+#define A32OPC(name, type, ...) OpcodeInfo::type,
+#define A64OPC(name, type, ...) OpcodeInfo::type,
+#include "./opcodes.inc"
+#undef OPCODE
+#undef A32OPC
+#undef A64OPC
+};
+
 Type GetTypeOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).type;
+    return type_of[static_cast<size_t>(op)];
 }
 
-// x86Sim: a flat byte table (Inst::NumArgs runs for every argument loop while translating)
-static const auto num_args_of = [] {
-    std::array<u8, OpcodeInfo::opcode_info.size()> n{};
-    for (size_t i = 0; i < n.size(); i++)
-        n[i] = static_cast<u8>(OpcodeInfo::opcode_info[i].arg_types.size());
-    return n;
-}();
-
-size_t GetNumArgsOf(Opcode op) {
-    return num_args_of[static_cast<size_t>(op)];
-}
+static_assert(detail::num_args_of.size() == OpcodeCount);
 
 Type GetArgTypeOf(Opcode op, size_t arg_index) {
     return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.at(arg_index);

@@ -121,7 +121,8 @@ public:
         HostLoc loc;
         s32 offset;
     };
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<Pinned> pinned = {});
+    /// locations: for this one to work with. They keep their memory from one block to the next
+    explicit RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order, std::span<const Pinned> pinned, std::vector<HostLocInfo>& locations);
 
     /// without: an argument that is not defined, as the instruction computes it itself (EmitContext::computed_at_use)
     ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
@@ -212,9 +213,9 @@ public:
 private:
     friend struct Argument;
 
-    std::vector<HostLoc> gpr_order;
-    std::vector<HostLoc> xmm_order;
-    std::vector<Pinned> pinned;
+    std::span<const HostLoc> gpr_order;
+    std::span<const HostLoc> xmm_order;
+    std::span<const Pinned> pinned;
     // x86Sim: HostCall: the pinned registers that C++ does not keep, in the JitState until the end of the instruction, and what
     // values they held: these stay theirs
     std::vector<std::pair<Pinned, HostLocInfo>> stored_pinned;
@@ -256,18 +257,19 @@ private:
     };
     std::vector<Borrowed> borrowed;
     std::optional<HostLoc> Borrow(bool xmm);
-    const std::vector<HostLoc>& OrderOf(HostLoc loc) const { return HostLocIsXMM(loc) ? xmm_order : gpr_order; }
+    std::span<const HostLoc> OrderOf(HostLoc loc) const { return HostLocIsXMM(loc) ? xmm_order : gpr_order; }
     bool AllLocked(std::span<const HostLoc> order) const { return std::all_of(order.begin(), order.end(), [this](HostLoc loc) { return LocInfo(loc).IsLocked(); }); }
     bool MustBorrow(std::span<const HostLoc> desired) const { return !in_host_call && (desired.data() == gpr_order.data() || desired.data() == xmm_order.data()) && AllLocked(desired); }
     void MakeRoomFor(HostLoc loc);
     void StorePinned(const Pinned& p);
     void LoadPinned(const Pinned& p);
 
-    std::vector<HostLocInfo> hostloc_info;
+    std::vector<HostLocInfo>& hostloc_info;
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only
     // those (ReleaseAll() of an untouched one changes nothing): it walked all 96 (16 GPRs, 16 XMMs, 64 spill slots)
     // after every IR instruction, ~5% of translating.
     std::array<u64, 3> scope_dirty{};
+    std::array<u64, 3> ever_dirty{};  // ... since the start of the block
     HostLocInfo& LocInfo(HostLoc loc);
     const HostLocInfo& LocInfo(HostLoc loc) const;
 

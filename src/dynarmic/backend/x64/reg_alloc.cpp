@@ -269,12 +269,15 @@ bool Argument::IsInMemory() const {
     return HostLocIsSpill(*reg_alloc.ValueLocation(value.GetInst()));
 }
 
-RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<Pinned> pinned)
-        : gpr_order(std::move(gpr_order))
-        , xmm_order(std::move(xmm_order))
-        , pinned(std::move(pinned))
-        , hostloc_info(FirstGuestLoc + GuestLocCount)
-        , code(code) {}
+RegAlloc::RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order, std::span<const Pinned> pinned, std::vector<HostLocInfo>& locations)
+        : gpr_order(gpr_order)
+        , xmm_order(xmm_order)
+        , pinned(pinned)
+        , hostloc_info(locations)
+        , code(code) {
+    hostloc_info.resize(FirstGuestLoc + GuestLocCount);
+    ForgetHomes();
+}
 
 RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without) {
     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
@@ -803,7 +806,7 @@ void RegAlloc::EndOfAllocScope() {
         for (u64 m = scope_dirty[w]; m; m &= m - 1) {
             hostloc_info[w * 64 + static_cast<size_t>(std::countr_zero(m))].ReleaseAll();
         }
-        scope_dirty[w] = 0;
+        ever_dirty[w] |= std::exchange(scope_dirty[w], 0);
     }
     for (auto& b : borrowed) {
         LocInfo(b.slot).WriteLock();
@@ -826,7 +829,11 @@ void RegAlloc::EndOfAllocScope() {
 }
 
 void RegAlloc::AssertNoMoreUses() {
-    ASSERT(std::all_of(hostloc_info.begin(), hostloc_info.end(), [](const auto& i) { return i.IsEmpty(); }));
+    for (size_t w = 0; w < ever_dirty.size(); w++) {
+        for (u64 m = ever_dirty[w] | scope_dirty[w]; m; m &= m - 1) {
+            ASSERT(hostloc_info[w * 64 + static_cast<size_t>(std::countr_zero(m))].IsEmpty());
+        }
+    }
 }
 
 void RegAlloc::EmitVerboseDebuggingOutput() {

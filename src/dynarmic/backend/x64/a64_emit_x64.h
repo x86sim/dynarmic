@@ -230,6 +230,14 @@ protected:
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs)
     // What the code being emitted has there: UserConfig::pinned_regs, or in a loop with a map of its own that one's
     A64::PinnedRegisters pins = conf.pinned_regs;
+    struct Registers {
+        std::vector<HostLoc> gprs, xmms;  // free ones
+        std::vector<RegAlloc::Pinned> pinned;
+        u32 pinned_guest_regs = 0;
+    };
+    Registers RegistersFor(const LoopMap* map) const;
+    const Registers registers_outside = RegistersFor(nullptr);
+    std::vector<HostLocInfo> locations;
     // ... that map: of the block being emitted, or that it goes into. While `pins` are the loop's, so are the XMM registers
     const LoopMap* loop = nullptr;
     bool in_loop = false;

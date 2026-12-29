@@ -58,10 +58,10 @@ public:
     // x86Sim: inline fast paths. Called millions of times per boot while translating (~3.5% of a no-cache boot's
     // SpringBoard CPU out of line, which LTO kept: the Identity case recurses). Only an Opaque value (an instruction's
     // result) can be an Identity; the rest is in value.cpp.
-    bool IsIdentity() const { return type == Type::Opaque && IsIdentitySlow(); }
+    bool IsIdentity() const;
     bool IsEmpty() const { return type == Type::Void; }
-    bool IsImmediate() const { return type != Type::Opaque || IsImmediateSlow(); }
-    Type GetType() const { return type != Type::Opaque ? type : GetTypeSlow(); }
+    bool IsImmediate() const;
+    Type GetType() const;
 
     Inst* GetInst() const;
     Inst* GetInstRecursive() const;
@@ -134,9 +134,6 @@ public:
     bool IsZero() const;
 
 private:
-    bool IsIdentitySlow() const;
-    bool IsImmediateSlow() const;
-    Type GetTypeSlow() const;
 
     Type type;
 
@@ -192,3 +189,5 @@ using NZCV = TypedValue<Type::NZCVFlags>;
 using Table = TypedValue<Type::Table>;
 
 }  // namespace Dynarmic::IR
+
+#include "dynarmic/ir/microinstruction.h"  // the definitions that need Inst
