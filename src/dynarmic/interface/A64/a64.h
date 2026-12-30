@@ -110,7 +110,7 @@ public:
     static void SetHostCallStubs(void* base, std::size_t bytes);
     /// x86Sim: FastDispatch table entries (power of two, 4K-1M) for emitters created after this call.
     static void SetFastDispatchEntries(std::size_t n);
-    /// x86Sim: AOT. Location descriptors of the blocks in a saved cache (empty on mismatch or failure).
+    /// x86Sim: AOT. Location descriptors of the blocks in a saved cache, in the order of their code (empty on mismatch or failure).
     /// build_id 0 accepts any build (the hot set outlives codegen changes; only the image UUID must match).
     static std::vector<std::uint64_t> ReadPersistentDescriptors(const std::string& path,
                                                                 const std::uint8_t cache_uuid[16],

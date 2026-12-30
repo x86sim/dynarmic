@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 
@@ -703,6 +704,28 @@ TEST_CASE("x86Sim: a block that got checks of its addresses is not in the image"
     }
 }
 
+TEST_CASE("x86Sim: the list of an image's blocks is in the order of their code", "[a64][x86sim]") {
+    const std::vector<u32> words{72, 0, 40, 104, 8, 56, 88, 24, 16, 64};  // the order they first run in
+    const std::string file = "x86sim_codegen_order." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    Phone phone;
+    phone.env.code.assign(128, 0xD65F03C0);  // ret
+    phone.env.code[127] = kSvc;
+    phone.Start();
+    for (const u32 w : words) {
+        phone.jit->SetRegister(30, kCode + 127 * 4);
+        phone.Run(kCode + w * 4);
+    }
+    REQUIRE(A64::Jit::SavePersistentCache(*phone.shared, file, uuid.data(), 1, kCode, kCode + 127 * 4) != 0);
+    const auto list = A64::Jit::ReadPersistentDescriptors(file, uuid.data(), 0);
+    std::remove(file.c_str());
+    std::vector<u32> got;
+    for (const u64 d : list) {
+        got.push_back(static_cast<u32>((A64::LocationDescriptor{IR::LocationDescriptor{d}}.PC() - kCode) / 4));
+    }
+    CHECK(got == words);
+}
+
 TEST_CASE("x86Sim: the image has each of its blocks, on any page, and no others", "[a64][x86sim]") {
     static constexpr u32 kPage = 0x1000 / 4;
     // the first and last word of a page, several on one, empty pages between them; then what the image lacks: before, between and
@@ -795,6 +818,18 @@ TEST_CASE("x86Sim: a loop with a register map of its own, in which every access 
                 }
             }
             REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) >= 2);
+            // They come with the block that goes into the loop, not one by one, as from the list of an image's blocks
+            Phone again;
+            program(again);
+            size_t in_loop = 0;
+            for (const u64 d : A64::Jit::ReadPersistentDescriptors(file, uuid.data(), 0)) {
+                if (A64::LocationDescriptor{IR::LocationDescriptor{d}}.LoopHead()) {
+                    again.jit->Pretranslate(d);
+                    in_loop++;
+                }
+            }
+            CHECK(in_loop == 2);
+            CHECK(A64::Jit::GetSharedStats(*again.shared).blocks == 0);
         }
         Phone phone;
         program(phone);
