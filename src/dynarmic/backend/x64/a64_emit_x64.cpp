@@ -4442,7 +4442,13 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
         }
         return;
     }
-    if (const auto to = to_then; to && !(to_else && pc(*to_then) < pc(*to_else))) {
+    // The final jump goes to what most likely comes right behind (JoinFinalJump): the nearer side, or the one that has no code yet. (The
+    // image's builder has an order of its own.)
+    bool jumps_to_then = to_then && !(to_else && pc(*to_then) < pc(*to_else));
+    if (to_then && to_else && !aot_successors && GetBasicBlock(*to_then).has_value() != GetBasicBlock(*to_else).has_value()) {
+        jumps_to_then = GetBasicBlock(*to_then).has_value();
+    }
+    if (const auto to = to_then; jumps_to_then) {
         EmitRel32Link(cc, *to);
         EmitTerminal(else_, initial_location, is_single_step);
     } else if (const auto to = to_else) {
