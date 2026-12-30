@@ -9,6 +9,10 @@
 
 namespace Dynarmic::Backend::X64 {
 
+/// x86Sim: the words of QC: the first half for flags of a byte, the others for masks (a word written as both could not be
+/// forwarded from the one to the other)
+constexpr size_t qc_slots = 8;
+
 struct JitStateInfo {
     template<typename JitStateType>
     JitStateInfo(const JitStateType&, size_t bias = 0)  // x86Sim Perf 20: offsets from r15 = state + bias

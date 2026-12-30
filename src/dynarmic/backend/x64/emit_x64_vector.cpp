@@ -148,7 +148,7 @@ static void EmitOneArgumentFallbackWithSaturation(BlockOfCode& code, EmitContext
 
     ctx.reg_alloc.ReleaseStackSpace(stack_space + ABI_SHADOW_SPACE);
 
-    code.or_(code.byte[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], code.ABI_RETURN.cvt8());
+    code.or_(ctx.QC(code, code.byte), code.ABI_RETURN.cvt8());
 
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -176,7 +176,7 @@ static void EmitTwoArgumentFallbackWithSaturation(BlockOfCode& code, EmitContext
 
     ctx.reg_alloc.ReleaseStackSpace(stack_space + ABI_SHADOW_SPACE);
 
-    code.or_(code.byte[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], code.ABI_RETURN.cvt8());
+    code.or_(ctx.QC(code, code.byte), code.ABI_RETURN.cvt8());
 
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -203,7 +203,7 @@ static void EmitTwoArgumentFallbackWithSaturationAndImmediate(BlockOfCode& code,
 
     ctx.reg_alloc.ReleaseStackSpace(stack_space + ABI_SHADOW_SPACE);
 
-    code.or_(code.byte[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], code.ABI_RETURN.cvt8());
+    code.or_(ctx.QC(code, code.byte), code.ABI_RETURN.cvt8());
 
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -1527,6 +1527,69 @@ void EmitX64::EmitVectorEor(EmitContext& ctx, IR::Inst* inst) {
     EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pxor, &Xbyak::CodeGenerator::vpxor);
 }
 
+// x86Sim: SDOT and UDOT: args: the sums so far, and the two operands of bytes. The instruction for it multiplies unsigned
+// bytes by signed ones: the one or the other operand moved by 128, and what that adds taken off again.
+static void EmitVectorDotProduct(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bool is_signed) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Xmm sum = ctx.reg_alloc.UseScratchXmm(args[0]);
+    const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(args[2]);
+    const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+
+    if (code.HasHostFeature(HostFeature::AVXVNNI)) {
+        code.vmovdqa(xmm0, code.BConst<8>(xword, 0x80));
+        if (is_signed) {
+            code.vpxor(tmp, a, xmm0);
+            code.vpdpbusd(sum, tmp, b, Xbyak::VexEncoding);
+            code.vpxor(tmp, tmp, tmp);
+            code.vpdpbusd(tmp, xmm0, b, Xbyak::VexEncoding);
+            code.vpsubd(sum, sum, tmp);
+        } else {
+            code.vpxor(tmp, b, xmm0);
+            code.vpdpbusd(sum, a, tmp, Xbyak::VexEncoding);
+            code.vpsrlw(xmm0, xmm0, 1);  // 64
+            code.vpdpbusd(sum, a, xmm0, Xbyak::VexEncoding);
+            code.vpdpbusd(sum, a, xmm0, Xbyak::VexEncoding);
+        }
+        ctx.reg_alloc.DefineValue(inst, sum);
+        return;
+    }
+
+    const Xbyak::Xmm low = ctx.reg_alloc.ScratchXmm();
+    const auto widen = [&](const Xbyak::Xmm& to, const Xbyak::Xmm& from, bool high) {
+        // (each byte beside itself, or a zero, then to its place)
+        if (is_signed) {
+            code.movdqa(to, from);
+            high ? code.punpckhbw(to, to) : code.punpcklbw(to, to);
+            code.psraw(to, 8);
+        } else {
+            code.pxor(to, to);
+            high ? code.punpckhbw(to, from) : code.punpcklbw(to, from);
+            code.psrlw(to, 8);
+        }
+    };
+    widen(low, a, false);
+    widen(tmp, b, false);
+    code.pmaddwd(low, tmp);
+    widen(xmm0, a, true);
+    widen(tmp, b, true);
+    code.pmaddwd(xmm0, tmp);
+    code.movdqa(tmp, low);
+    code.shufps(low, xmm0, 0b10001000);
+    code.shufps(tmp, xmm0, 0b11011101);
+    code.paddd(low, tmp);
+    code.paddd(sum, low);
+    ctx.reg_alloc.DefineValue(inst, sum);
+}
+
+void EmitX64::EmitVectorDotProductSigned8(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorDotProduct(code, ctx, inst, true);
+}
+
+void EmitX64::EmitVectorDotProductUnsigned8(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorDotProduct(code, ctx, inst, false);
+}
+
 void EmitX64::EmitVectorEqual8(EmitContext& ctx, IR::Inst* inst) {
     EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqb, &Xbyak::CodeGenerator::vpcmpeqb);
 }
@@ -2581,8 +2644,48 @@ void EmitX64::EmitVectorMultiplySignedWiden8(EmitContext&, IR::Inst*) {
     ASSERT_FALSE("Unexpected VectorMultiplySignedWiden8");
 }
 
-void EmitX64::EmitVectorMultiplySignedWiden16(EmitContext&, IR::Inst*) {
-    ASSERT_FALSE("Unexpected VectorMultiplySignedWiden16");
+// x86Sim: sets QC where `a` has one of the bits of `mask`: those of lanes that lie outside what they were narrowed to
+static void EmitQCIfAny(BlockOfCode& code, EmitContext& ctx, const Xbyak::Xmm& a, const Xbyak::Address& mask) {
+    const Xbyak::Reg32 any = ctx.reg_alloc.ScratchGpr().cvt32();
+    code.xor_(any, any);
+    code.vptest(a, mask);
+    code.setnz(any.cvt8());
+    code.or_(ctx.QC(code, code.byte), any.cvt8());
+}
+
+static Xbyak::Address UpperHalves(BlockOfCode& code, size_t esize) {
+    return esize == 16 ? code.BConst<16>(xword, 0xFF00) : code.BConst<32>(xword, 0xFFFF0000);
+}
+
+// x86Sim: the products' halves, each by one multiplication, put together: shorter than to widen both and multiply 32 bits
+static void EmitVectorMultiplyWiden16(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bool is_signed, bool upper) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Xmm high = ctx.reg_alloc.ScratchXmm();
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        is_signed ? code.vpmulhw(high, a, b) : code.vpmulhuw(high, a, b);
+        code.vpmullw(result, a, b);
+        upper ? code.vpunpckhwd(result, result, high) : code.vpunpcklwd(result, result, high);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+    const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
+    const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(args[1]);
+    code.movdqa(high, a);
+    is_signed ? code.pmulhw(high, b) : code.pmulhuw(high, b);
+    code.pmullw(a, b);
+    upper ? code.punpckhwd(a, high) : code.punpcklwd(a, high);
+    ctx.reg_alloc.DefineValue(inst, a);
+}
+
+void EmitX64::EmitVectorMultiplySignedWiden16(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorMultiplyWiden16(code, ctx, inst, true, false);
+}
+
+void EmitX64::EmitVectorMultiplySignedWidenUpper16(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorMultiplyWiden16(code, ctx, inst, true, true);
 }
 
 void EmitX64::EmitVectorMultiplySignedWiden32(EmitContext&, IR::Inst*) {
@@ -2593,8 +2696,12 @@ void EmitX64::EmitVectorMultiplyUnsignedWiden8(EmitContext&, IR::Inst*) {
     ASSERT_FALSE("Unexpected VectorMultiplyUnsignedWiden8");
 }
 
-void EmitX64::EmitVectorMultiplyUnsignedWiden16(EmitContext&, IR::Inst*) {
-    ASSERT_FALSE("Unexpected VectorMultiplyUnsignedWiden16");
+void EmitX64::EmitVectorMultiplyUnsignedWiden16(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorMultiplyWiden16(code, ctx, inst, false, false);
+}
+
+void EmitX64::EmitVectorMultiplyUnsignedWidenUpper16(EmitContext& ctx, IR::Inst* inst) {
+    EmitVectorMultiplyWiden16(code, ctx, inst, false, true);
 }
 
 void EmitX64::EmitVectorMultiplyUnsignedWiden32(EmitContext&, IR::Inst*) {
@@ -3992,6 +4099,61 @@ void EmitX64::EmitVectorRoundingHalvingAddU32(EmitContext& ctx, IR::Inst* inst) 
     EmitVectorRoundingHalvingAddUnsigned(32, ctx, inst, code);
 }
 
+// x86Sim: SQSHL, UQSHL, SQRSHL, UQRSHL and SRSHL of 32-bit lanes: to the left by the lowest byte of each lane of the second
+// operand, saturated and QC set where bits are lost, or to the right where it is negative, rounded or not. The shifts of AVX2
+// give zeros (or the sign) for amounts of 32 and more, as ARM's.
+template<bool is_signed, bool rounding, bool saturating>
+static void EmitVectorShift32AVX2(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm shift = ctx.reg_alloc.UseScratchXmm(args[1]);
+    const Xbyak::Xmm left = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Xmm right = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+    const auto shift_right = [&](const Xbyak::Xmm& to, const Xbyak::Xmm& from, const Xbyak::Xmm& by) {
+        is_signed ? code.vpsravd(to, from, by) : code.vpsrlvd(to, from, by);
+    };
+
+    code.vpslld(shift, shift, 24);
+    code.vpsrad(shift, shift, 24);
+    code.vpcmpeqd(tmp, tmp, tmp);
+    if constexpr (rounding) {
+        // one bit less, then that bit: half of what is left, and the bit lost by it
+        code.vpxor(right, shift, tmp);
+        shift_right(right, a, right);
+        code.vpsrld(tmp, tmp, 31);
+        code.vpand(tmp, tmp, right);
+        is_signed ? code.vpsrad(right, right, 1) : code.vpsrld(right, right, 1);
+        code.vpaddd(right, right, tmp);
+    } else {
+        code.vpsignd(right, shift, tmp);
+        shift_right(right, a, right);
+    }
+    code.vpsllvd(left, a, shift);
+    if constexpr (saturating) {
+        const Xbyak::Reg32 lost = ctx.reg_alloc.ScratchGpr().cvt32();
+        // xmm0: the lanes whose bits did not come back, of those shifted to the left
+        shift_right(xmm0, left, shift);
+        code.vpcmpeqd(xmm0, xmm0, a);
+        code.vpor(xmm0, xmm0, shift);
+        code.vpsrad(xmm0, xmm0, 31);
+        code.vpcmpeqd(tmp, tmp, tmp);
+        code.vpxor(xmm0, xmm0, tmp);
+        if constexpr (is_signed) {
+            code.vpsrad(tmp, a, 31);
+            code.vpxor(tmp, tmp, code.BConst<32>(xword, 0x7FFFFFFF));
+            code.vpblendvb(left, left, tmp, xmm0);
+        } else {
+            code.vpor(left, left, xmm0);
+        }
+        code.vmovmskps(lost, xmm0);
+        code.or_(ctx.QC(code, code.dword), lost);
+    }
+    code.vblendvps(left, left, right, shift);
+
+    ctx.reg_alloc.DefineValue(inst, left);
+}
+
 template<typename T, typename U>
 static void RoundingShiftLeft(VectorArray<T>& out, const VectorArray<T>& lhs, const VectorArray<U>& rhs) {
     using signed_type = std::make_signed_t<T>;
@@ -4091,6 +4253,10 @@ void EmitX64::EmitVectorRoundingShiftLeftS16(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorRoundingShiftLeftS32(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX2)) {
+        EmitVectorShift32AVX2<true, true, false>(code, ctx, inst);
+        return;
+    }
     EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<s32>& result, const VectorArray<s32>& lhs, const VectorArray<s32>& rhs) {
         RoundingShiftLeft(result, lhs, rhs);
     });
@@ -4458,7 +4624,7 @@ static void EmitVectorSignedSaturatedAbs(size_t esize, BlockOfCode& code, EmitCo
         UNREACHABLE();
     }
 
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
     ctx.reg_alloc.DefineValue(inst, data);
 }
 
@@ -4593,7 +4759,7 @@ static void EmitVectorSignedSaturatedAccumulateUnsigned(BlockOfCode& code, EmitC
 
     const Xbyak::Reg32 mask = ctx.reg_alloc.ScratchGpr().cvt32();
     code.pmovmskb(mask, xmm0);
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], mask);
+    code.or_(ctx.QC(code, code.dword), mask);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
         code.pblendvb(result, tmp);
@@ -4679,7 +4845,7 @@ static void EmitVectorSignedSaturatedDoublingMultiply16(BlockOfCode& code, EmitC
 
     const Xbyak::Reg32 bit = ctx.reg_alloc.ScratchGpr().cvt32();
     code.pmovmskb(bit, upper_tmp);
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
 
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -4730,7 +4896,7 @@ void EmitVectorSignedSaturatedDoublingMultiply32(BlockOfCode& code, EmitContext&
         code.vpcmpeqd(mask, result, code.Const(xword, 0x8000000080000000, 0x8000000080000000));
         code.vpxor(result, result, mask);
         code.pmovmskb(bit, mask);
-        code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+        code.or_(ctx.QC(code, code.dword), bit);
 
         ctx.reg_alloc.Release(mask);
         ctx.reg_alloc.Release(bit);
@@ -4786,7 +4952,7 @@ void EmitVectorSignedSaturatedDoublingMultiply32(BlockOfCode& code, EmitContext&
     code.pcmpeqd(tmp, result);
     code.pxor(result, tmp);
     code.pmovmskb(bit, tmp);
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
 
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -4820,7 +4986,7 @@ void EmitX64::EmitVectorSignedSaturatedDoublingMultiplyLong16(EmitContext& ctx, 
 
     const Xbyak::Reg32 bit = ctx.reg_alloc.ScratchGpr().cvt32();
     code.pmovmskb(bit, y);
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
 
     ctx.reg_alloc.DefineValue(inst, x);
 }
@@ -4873,13 +5039,32 @@ void EmitX64::EmitVectorSignedSaturatedDoublingMultiplyLong32(EmitContext& ctx, 
         code.pxor(x, y);
         code.pmovmskb(bit, y);
     }
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
 
     ctx.reg_alloc.DefineValue(inst, x);
 }
 
 static void EmitVectorSignedSaturatedNarrowToSigned(size_t original_esize, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        // what fits is not negative and has no bit of the upper half once the least of it is taken off
+        code.vpxor(xmm0, xmm0, xmm0);
+        if (original_esize == 16) {
+            code.vpacksswb(result, a, xmm0);
+            code.vpaddw(xmm0, a, code.BConst<16>(xword, 0x80));
+        } else {
+            code.vpackssdw(result, a, xmm0);
+            code.vpaddd(xmm0, a, code.BConst<32>(xword, 0x8000));
+        }
+        EmitQCIfAny(code, ctx, xmm0, UpperHalves(code, original_esize));
+        ctx.upper_zero.emplace_back(inst, 64);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+
     const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(args[0]);
     const Xbyak::Xmm dest = ctx.reg_alloc.ScratchXmm();
     const Xbyak::Xmm reconstructed = ctx.reg_alloc.ScratchXmm();
@@ -4912,7 +5097,7 @@ static void EmitVectorSignedSaturatedNarrowToSigned(size_t original_esize, Block
     code.pcmpeqd(reconstructed, src);
     code.movmskps(bit, reconstructed);
     code.xor_(bit, 0b1111);
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
 
     ctx.reg_alloc.DefineValue(inst, dest);
 }
@@ -4940,6 +5125,18 @@ void EmitX64::EmitVectorSignedSaturatedNarrowToSigned64(EmitContext& ctx, IR::In
 
 static void EmitVectorSignedSaturatedNarrowToUnsigned(size_t original_esize, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.vpxor(xmm0, xmm0, xmm0);
+        original_esize == 16 ? code.vpackuswb(result, a, xmm0) : code.vpackusdw(result, a, xmm0);
+        EmitQCIfAny(code, ctx, a, UpperHalves(code, original_esize));
+        ctx.upper_zero.emplace_back(inst, 64);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+
     const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(args[0]);
     const Xbyak::Xmm dest = ctx.reg_alloc.ScratchXmm();
     const Xbyak::Xmm reconstructed = ctx.reg_alloc.ScratchXmm();
@@ -4967,7 +5164,7 @@ static void EmitVectorSignedSaturatedNarrowToUnsigned(size_t original_esize, Blo
     code.pcmpeqd(reconstructed, src);
     code.movmskps(bit, reconstructed);
     code.xor_(bit, 0b1111);
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
 
     ctx.reg_alloc.DefineValue(inst, dest);
 }
@@ -5070,7 +5267,7 @@ static void EmitVectorSignedSaturatedNeg(size_t esize, BlockOfCode& code, EmitCo
     // Check if any elements matched the mask prior to performing saturation. If so, set the Q bit.
     const Xbyak::Reg32 bit = ctx.reg_alloc.ScratchGpr().cvt32();
     code.pmovmskb(bit, tmp);
-    code.or_(code.dword[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc], bit);
+    code.or_(ctx.QC(code, code.dword), bit);
 
     ctx.reg_alloc.DefineValue(inst, zero);
 }
@@ -5199,6 +5396,10 @@ void EmitX64::EmitVectorSignedSaturatedRoundingShiftLeft16(EmitContext& ctx, IR:
 }
 
 void EmitX64::EmitVectorSignedSaturatedRoundingShiftLeft32(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX2)) {
+        EmitVectorShift32AVX2<true, true, true>(code, ctx, inst);
+        return;
+    }
     EmitTwoArgumentFallbackWithSaturation(code, ctx, inst, VectorSaturatedRoundingShiftLeft<s32>);
 }
 
@@ -5215,6 +5416,10 @@ void EmitX64::EmitVectorSignedSaturatedShiftLeft16(EmitContext& ctx, IR::Inst* i
 }
 
 void EmitX64::EmitVectorSignedSaturatedShiftLeft32(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX2)) {
+        EmitVectorShift32AVX2<true, false, true>(code, ctx, inst);
+        return;
+    }
     EmitTwoArgumentFallbackWithSaturation(code, ctx, inst, VectorSignedSaturatedShiftLeft<s32>);
 }
 
@@ -6133,7 +6338,49 @@ void EmitX64::EmitVectorUnsignedSaturatedAccumulateSigned64(EmitContext& ctx, IR
     });
 }
 
+// x86Sim: UQXTN: the lanes no greater than the narrow ones' greatest, packed; QC where that changed one
+static void EmitVectorUnsignedSaturatedNarrowAVX(size_t esize, BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+
+    code.vpxor(xmm0, xmm0, xmm0);
+    switch (esize) {
+    case 16:
+        code.vpminuw(result, a, code.BConst<16>(xword, 0xFF));
+        code.vpackuswb(result, result, xmm0);
+        EmitQCIfAny(code, ctx, a, UpperHalves(code, esize));
+        break;
+    case 32:
+        code.vpminud(result, a, code.BConst<32>(xword, 0xFFFF));
+        code.vpackusdw(result, result, xmm0);
+        EmitQCIfAny(code, ctx, a, UpperHalves(code, esize));
+        break;
+    case 64: {
+        const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+        code.vpsrlq(tmp, a, 32);
+        code.vpcmpeqq(result, tmp, xmm0);
+        code.vpcmpeqd(xmm0, xmm0, xmm0);
+        code.vpxor(result, result, xmm0);
+        code.vpor(result, result, a);
+        code.vpshufd(result, result, 0b00001000);
+        code.vmovq(result, result);
+        EmitQCIfAny(code, ctx, tmp, code.BConst<64>(xword, ~u64(0)));
+        break;
+    }
+    default:
+        UNREACHABLE();
+    }
+
+    ctx.upper_zero.emplace_back(inst, 64);
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
 void EmitX64::EmitVectorUnsignedSaturatedNarrow16(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        EmitVectorUnsignedSaturatedNarrowAVX(16, code, ctx, inst);
+        return;
+    }
     EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u8>& result, const VectorArray<u16>& a) {
         result = {};
         bool qc_flag = false;
@@ -6147,6 +6394,10 @@ void EmitX64::EmitVectorUnsignedSaturatedNarrow16(EmitContext& ctx, IR::Inst* in
 }
 
 void EmitX64::EmitVectorUnsignedSaturatedNarrow32(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        EmitVectorUnsignedSaturatedNarrowAVX(32, code, ctx, inst);
+        return;
+    }
     EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u16>& result, const VectorArray<u32>& a) {
         result = {};
         bool qc_flag = false;
@@ -6160,6 +6411,10 @@ void EmitX64::EmitVectorUnsignedSaturatedNarrow32(EmitContext& ctx, IR::Inst* in
 }
 
 void EmitX64::EmitVectorUnsignedSaturatedNarrow64(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        EmitVectorUnsignedSaturatedNarrowAVX(64, code, ctx, inst);
+        return;
+    }
     EmitOneArgumentFallbackWithSaturation(code, ctx, inst, [](VectorArray<u32>& result, const VectorArray<u64>& a) {
         result = {};
         bool qc_flag = false;
@@ -6217,6 +6472,10 @@ void EmitX64::EmitVectorUnsignedSaturatedRoundingShiftLeft16(EmitContext& ctx, I
 }
 
 void EmitX64::EmitVectorUnsignedSaturatedRoundingShiftLeft32(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX2)) {
+        EmitVectorShift32AVX2<false, true, true>(code, ctx, inst);
+        return;
+    }
     EmitTwoArgumentFallbackWithSaturation(code, ctx, inst, VectorSaturatedRoundingShiftLeft<u32>);
 }
 
@@ -6233,6 +6492,10 @@ void EmitX64::EmitVectorUnsignedSaturatedShiftLeft16(EmitContext& ctx, IR::Inst*
 }
 
 void EmitX64::EmitVectorUnsignedSaturatedShiftLeft32(EmitContext& ctx, IR::Inst* inst) {
+    if (code.HasHostFeature(HostFeature::AVX2)) {
+        EmitVectorShift32AVX2<false, false, true>(code, ctx, inst);
+        return;
+    }
     EmitTwoArgumentFallbackWithSaturation(code, ctx, inst, VectorUnsignedSaturatedShiftLeft<u32>);
 }
 

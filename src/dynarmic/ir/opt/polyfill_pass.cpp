@@ -184,11 +184,6 @@ void PolyfillPass(IR::Block& block, const PolyfillOptions& polyfill) {
                 PolyfillVectorMultiplyWiden<8, true>(ir, inst);
             }
             break;
-        case IR::Opcode::VectorMultiplySignedWiden16:
-            if (polyfill.vector_multiply_widen) {
-                PolyfillVectorMultiplyWiden<16, true>(ir, inst);
-            }
-            break;
         case IR::Opcode::VectorMultiplySignedWiden32:
             if (polyfill.vector_multiply_widen) {
                 PolyfillVectorMultiplyWiden<32, true>(ir, inst);
@@ -197,11 +192,6 @@ void PolyfillPass(IR::Block& block, const PolyfillOptions& polyfill) {
         case IR::Opcode::VectorMultiplyUnsignedWiden8:
             if (polyfill.vector_multiply_widen) {
                 PolyfillVectorMultiplyWiden<8, false>(ir, inst);
-            }
-            break;
-        case IR::Opcode::VectorMultiplyUnsignedWiden16:
-            if (polyfill.vector_multiply_widen) {
-                PolyfillVectorMultiplyWiden<16, false>(ir, inst);
             }
             break;
         case IR::Opcode::VectorMultiplyUnsignedWiden32:

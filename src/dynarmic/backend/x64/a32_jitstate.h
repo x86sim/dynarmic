@@ -9,6 +9,7 @@
 
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/backend/x64/jitstate_info.h"
 namespace Dynarmic::Backend::X64 {
 
 class BlockOfCode;
@@ -53,7 +54,7 @@ struct A32JitState {
     void ResetRSB();
 
     u32 fpsr_exc = 0;
-    u32 fpsr_qc = 0;
+    std::array<u32, qc_slots> fpsr_qc{};  // QC is set where any of them is not zero (EmitContext::QC)
     u32 fpsr_nzcv = 0;
     u32 Fpscr() const;
     void SetFpscr(u32 FPSCR);

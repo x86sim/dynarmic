@@ -9,6 +9,7 @@
 
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/backend/x64/jitstate_info.h"
 #include "dynarmic/backend/x64/nzcv_util.h"
 #include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
@@ -90,7 +91,7 @@ struct A64JitState {
     }
 
     u32 fpsr_exc = 0;
-    u32 fpsr_qc = 0;
+    std::array<u32, qc_slots> fpsr_qc{};  // QC is set where any of them is not zero (EmitContext::QC)
     u32 fpcr = 0;
     u32 GetFpcr() const;
     u32 GetFpsr() const;

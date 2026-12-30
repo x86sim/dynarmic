@@ -77,6 +77,11 @@ struct EmitContext {
 
     std::vector<std::function<void()>> deferred_emits;
 
+    // x86Sim: where the next saturating instruction ORs into QC what it found (a byte, or a mask in 32 bits). They take turns
+    // with several words: with one alone each waited for the one before it, a decoder's whole transform one by one.
+    Xbyak::Address QC(BlockOfCode& code, const Xbyak::AddressFrame& size);
+    std::array<u8, 2> qc_turns{};
+
     // x86Sim: an invalid operation raises an exception, whose handler (nan_trap.cpp) gives vadd, vsub, vmul, vdiv and vsqrt the
     // result of the guest's instruction. They have its operands in its order then: of two quiet NaNs x86 and ARM take the first.
     bool nan_traps = false;

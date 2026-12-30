@@ -7,6 +7,7 @@
 
 #include <mcl/assert.hpp>
 
+#include "dynarmic/frontend/A64/translate/impl/complex.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
 
 namespace Dynarmic::A64 {
@@ -116,36 +117,16 @@ bool FPMultiplyByElementHalfPrecision(TranslatorVisitor& v, bool Q, Imm<1> L, Im
     return true;
 }
 
-using ExtensionFunction = IR::U32 (IREmitter::*)(const IR::UAny&);
-
-bool DotProduct(TranslatorVisitor& v, bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, ExtensionFunction extension) {
+bool DotProduct(TranslatorVisitor& v, bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, bool is_signed) {
     if (size != 0b10) {
         return v.ReservedValue();
     }
 
     const Vec Vm = concatenate(M, Vmlo).ZeroExtend<Vec>();
-    const size_t esize = 8 << size.ZeroExtend();
     const size_t datasize = Q ? 128 : 64;
-    const size_t elements = datasize / esize;
     const size_t index = concatenate(H, L).ZeroExtend();
-
-    const IR::U128 operand1 = v.V(datasize, Vn);
-    const IR::U128 operand2 = v.V(128, Vm);
-    IR::U128 result = v.V(datasize, Vd);
-
-    for (size_t i = 0; i < elements; i++) {
-        IR::U32 res_element = v.ir.Imm32(0);
-
-        for (size_t j = 0; j < 4; j++) {
-            const IR::U32 elem1 = (v.ir.*extension)(v.ir.VectorGetElement(8, operand1, 4 * i + j));
-            const IR::U32 elem2 = (v.ir.*extension)(v.ir.VectorGetElement(8, operand2, 4 * index + j));
-
-            res_element = v.ir.Add(res_element, v.ir.Mul(elem1, elem2));
-        }
-
-        res_element = v.ir.Add(v.ir.VectorGetElement(32, result, i), res_element);
-        result = v.ir.VectorSetElement(32, result, i, res_element);
-    }
+    const IR::U128 operand2 = Q ? v.ir.VectorBroadcastElement(32, v.V(128, Vm), index) : v.ir.VectorBroadcastElementLower(32, v.V(128, Vm), index);
+    const IR::U128 result = v.ir.VectorDotProduct(is_signed, v.V(datasize, Vd), v.V(datasize, Vn), operand2);
 
     v.V(datasize, Vd, result);
     return true;
@@ -166,12 +147,14 @@ bool MultiplyLong(TranslatorVisitor& v, bool Q, Imm<2> size, Imm<1> L, Imm<1> M,
     const size_t datasize = 64;
     const auto [index, Vm] = Combine(size, H, L, M, Vmlo);
 
-    const IR::U128 operand1 = v.Vpart(datasize, Vn, Q);
+    const bool upper16 = Q && esize == 16;
+    const IR::U128 operand1 = Q && !upper16 ? v.Vpart(datasize, Vn, 1) : v.V(128, Vn);  // (nothing reads the upper half)
     const IR::U128 operand2 = v.V(idxsize, Vm);
     const IR::U128 index_vector = v.ir.VectorBroadcastElement(esize, operand2, index);
 
     const IR::U128 result = [&] {
-        const IR::U128 product = sign == Signedness::Signed
+        const IR::U128 product = upper16 ? v.ir.VectorMultiplyWidenUpper16(sign == Signedness::Signed, operand1, index_vector)
+                               : sign == Signedness::Signed
                                    ? v.ir.VectorMultiplySignedWiden(esize, operand1, index_vector)
                                    : v.ir.VectorMultiplyUnsignedWiden(esize, operand1, index_vector);
 
@@ -234,60 +217,8 @@ bool TranslatorVisitor::FCMLA_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4
     const Vec Vm = concatenate(M, Vmlo).ZeroExtend<Vec>();
 
     const size_t datasize = Q ? 128 : 64;
-    const size_t num_elements = datasize / esize;
-    const size_t num_iterations = num_elements / 2;
-
-    const IR::U128 operand1 = V(datasize, Vn);
-    const IR::U128 operand2 = V(datasize, Vm);
-    const IR::U128 operand3 = V(datasize, Vd);
-    IR::U128 result = ir.ZeroVector();
-
-    IR::U32U64 element1;
-    IR::U32U64 element2;
-    IR::U32U64 element3;
-    IR::U32U64 element4;
-    for (size_t e = 0; e < num_iterations; ++e) {
-        const size_t first = e * 2;
-        const size_t second = first + 1;
-
-        const size_t index_first = index * 2;
-        const size_t index_second = index_first + 1;
-
-        switch (rot.ZeroExtend()) {
-        case 0b00:  // 0 degrees
-            element1 = ir.VectorGetElement(esize, operand2, index_first);
-            element2 = ir.VectorGetElement(esize, operand1, first);
-            element3 = ir.VectorGetElement(esize, operand2, index_second);
-            element4 = ir.VectorGetElement(esize, operand1, first);
-            break;
-        case 0b01:  // 90 degrees
-            element1 = ir.FPNeg(ir.VectorGetElement(esize, operand2, index_second));
-            element2 = ir.VectorGetElement(esize, operand1, second);
-            element3 = ir.VectorGetElement(esize, operand2, index_first);
-            element4 = ir.VectorGetElement(esize, operand1, second);
-            break;
-        case 0b10:  // 180 degrees
-            element1 = ir.FPNeg(ir.VectorGetElement(esize, operand2, index_first));
-            element2 = ir.VectorGetElement(esize, operand1, first);
-            element3 = ir.FPNeg(ir.VectorGetElement(esize, operand2, index_second));
-            element4 = ir.VectorGetElement(esize, operand1, first);
-            break;
-        case 0b11:  // 270 degrees
-            element1 = ir.VectorGetElement(esize, operand2, index_second);
-            element2 = ir.VectorGetElement(esize, operand1, second);
-            element3 = ir.FPNeg(ir.VectorGetElement(esize, operand2, index_first));
-            element4 = ir.VectorGetElement(esize, operand1, second);
-            break;
-        }
-
-        const IR::U32U64 operand3_elem1 = ir.VectorGetElement(esize, operand3, first);
-        const IR::U32U64 operand3_elem2 = ir.VectorGetElement(esize, operand3, second);
-
-        result = ir.VectorSetElement(esize, result, first, ir.FPMulAdd(operand3_elem1, element2, element1));
-        result = ir.VectorSetElement(esize, result, second, ir.FPMulAdd(operand3_elem2, element4, element3));
-    }
-
-    ir.SetQ(Vd, result);
+    const IR::U128 factor = ir.VectorBroadcastElement(2 * esize, V(128, Vm), index);
+    V(datasize, Vd, ComplexMultiplyAdd(*this, esize, V(datasize, Vd), V(datasize, Vn), factor, rot));
     return true;
 }
 
@@ -331,9 +262,9 @@ bool TranslatorVisitor::SMULL_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4
     return MultiplyLong(*this, Q, size, L, M, Vmlo, H, Vn, Vd, ExtraBehavior::None, Signedness::Signed);
 }
 
-bool TranslatorVisitor::SQDMULL_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+static bool SaturatedDoublingMultiplyLong(TranslatorVisitor& v, bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, ExtraBehavior extra_behavior) {
     if (size == 0b00 || size == 0b11) {
-        return ReservedValue();
+        return v.ReservedValue();
     }
 
     const size_t part = Q ? 1 : 0;
@@ -342,13 +273,30 @@ bool TranslatorVisitor::SQDMULL_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, I
     const size_t datasize = 64;
     const auto [index, Vm] = Combine(size, H, L, M, Vmlo);
 
-    const IR::U128 operand1 = Vpart(datasize, Vn, part);
-    const IR::U128 operand2 = V(idxsize, Vm);
-    const IR::U128 index_vector = ir.VectorBroadcastElement(esize, operand2, index);
-    const IR::U128 result = ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, index_vector);
+    const IR::U128 operand1 = v.Vpart(datasize, Vn, part);
+    const IR::U128 operand2 = v.V(idxsize, Vm);
+    const IR::U128 index_vector = v.ir.VectorBroadcastElement(esize, operand2, index);
+    IR::U128 result = v.ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, index_vector);
+    if (extra_behavior == ExtraBehavior::Accumulate) {
+        result = v.ir.VectorSignedSaturatedAdd(2 * esize, v.V(128, Vd), result);
+    } else if (extra_behavior == ExtraBehavior::Subtract) {
+        result = v.ir.VectorSignedSaturatedSub(2 * esize, v.V(128, Vd), result);
+    }
 
-    V(128, Vd, result);
+    v.V(128, Vd, result);
     return true;
+}
+
+bool TranslatorVisitor::SQDMULL_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, Q, size, L, M, Vmlo, H, Vn, Vd, ExtraBehavior::None);
+}
+
+bool TranslatorVisitor::SQDMLAL_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, Q, size, L, M, Vmlo, H, Vn, Vd, ExtraBehavior::Accumulate);
+}
+
+bool TranslatorVisitor::SQDMLSL_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, Q, size, L, M, Vmlo, H, Vn, Vd, ExtraBehavior::Subtract);
 }
 
 bool TranslatorVisitor::SQDMULH_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
@@ -390,11 +338,11 @@ bool TranslatorVisitor::SQRDMULH_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, 
 }
 
 bool TranslatorVisitor::SDOT_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
-    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, &IREmitter::SignExtendToWord);
+    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, true);
 }
 
 bool TranslatorVisitor::UDOT_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
-    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, &IREmitter::ZeroExtendToWord);
+    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, false);
 }
 
 bool TranslatorVisitor::UMLAL_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {

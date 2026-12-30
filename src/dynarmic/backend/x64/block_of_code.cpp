@@ -250,6 +250,8 @@ HostFeature GetHostFeatures() {
         features |= HostFeature::BMI2;
     if (cpu_info.has(Cpu::tLZCNT))
         features |= HostFeature::LZCNT;
+    if (cpu_info.has(Cpu::tAVX2) && cpu_info.has(Cpu::tAVX_VNNI))
+        features |= HostFeature::AVXVNNI;
     if (cpu_info.has(Cpu::tGFNI))
         features |= HostFeature::GFNI;
 

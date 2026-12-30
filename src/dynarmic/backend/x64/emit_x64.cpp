@@ -41,6 +41,12 @@ EmitContext::EmitContext(RegAlloc& reg_alloc, IR::Block& block)
 
 EmitContext::~EmitContext() = default;
 
+Xbyak::Address EmitContext::QC(BlockOfCode& code, const Xbyak::AddressFrame& size) {
+    const bool mask = &size == &code.dword;
+    const size_t slot = qc_turns[mask]++ % (qc_slots / 2) + (mask ? qc_slots / 2 : 0);
+    return size[code.r15 + code.GetJitStateInfo().offsetof_fpsr_qc + slot * sizeof(u32)];
+}
+
 EmitContext::Sum EmitContext::UseSum(IR::Inst* add) {
     const bool scaled = ComputedAtUse(add->GetArg(1));
     auto args = reg_alloc.GetArgumentInfo(add, scaled ? std::optional<size_t>{1} : std::nullopt);

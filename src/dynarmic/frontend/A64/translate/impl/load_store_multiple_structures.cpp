@@ -75,6 +75,56 @@ static bool SharedDecodeAndOperation(TranslatorVisitor& v, bool wback, IR::MemOp
             }
             offs = v.ir.Add(offs, v.ir.Imm64(ebytes * elements));
         }
+    } else if (selem != 3) {
+        // x86Sim: whole vectors, and their elements dealt out or brought together: of two registers' worth at a time, and of
+        // four in two rounds, in which the elements 0 and 2 (1 and 3) of each structure go together first
+        const auto reg = [&](size_t s) { return static_cast<Vec>((VecNumber(Vt) + s) % 32); };
+        const size_t memory = selem * datasize / 128;
+        const auto even = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorDeinterleaveEven(esize, a, b); };
+        const auto odd = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorDeinterleaveOdd(esize, a, b); };
+        std::array<IR::U128, 4> x;
+        if (memop == IR::MemOp::LOAD) {
+            for (size_t i = 0; i < memory; i++) {
+                x[i] = v.Mem(v.ir.Add(address, v.ir.Imm64(16 * i)), 16, IR::AccType::VEC);
+            }
+            if (!Q) {  // (each register's elements are in the lower half of what is dealt out of one vector and itself)
+                if (selem == 2) {
+                    x = {even(x[0], x[0]), odd(x[0], x[0])};
+                } else {
+                    const IR::U128 p = even(x[0], x[1]), q = odd(x[0], x[1]);
+                    x = {even(p, p), even(q, q), odd(p, p), odd(q, q)};
+                }
+            } else if (selem == 2) {
+                x = {even(x[0], x[1]), odd(x[0], x[1])};
+            } else {
+                const IR::U128 p0 = even(x[0], x[1]), p1 = even(x[2], x[3]), q0 = odd(x[0], x[1]), q1 = odd(x[2], x[3]);
+                x = {even(p0, p1), even(q0, q1), odd(p0, p1), odd(q0, q1)};
+            }
+            for (size_t s = 0; s < selem; s++) {
+                v.V(datasize, reg(s), x[s]);
+            }
+        } else {
+            const auto lower = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorInterleaveLower(esize, a, b); };
+            const auto upper = [&](const IR::U128& a, const IR::U128& b) { return v.ir.VectorInterleaveUpper(esize, a, b); };
+            for (size_t s = 0; s < selem; s++) {
+                x[s] = v.V(datasize, reg(s));
+            }
+            if (selem == 2) {
+                x = {lower(x[0], x[1]), Q ? upper(x[0], x[1]) : x[1]};
+            } else {
+                const IR::U128 p0 = lower(x[0], x[2]), q0 = lower(x[1], x[3]);
+                if (Q) {
+                    const IR::U128 p1 = upper(x[0], x[2]), q1 = upper(x[1], x[3]);
+                    x = {lower(p0, q0), upper(p0, q0), lower(p1, q1), upper(p1, q1)};
+                } else {
+                    x = {lower(p0, q0), upper(p0, q0)};
+                }
+            }
+            for (size_t i = 0; i < memory; i++) {
+                v.Mem(v.ir.Add(address, v.ir.Imm64(16 * i)), 16, IR::AccType::VEC, x[i]);
+            }
+        }
+        offs = v.ir.Imm64(16 * memory);
     } else {
         for (size_t e = 0; e < elements; e++) {
             for (size_t s = 0; s < selem; s++) {
