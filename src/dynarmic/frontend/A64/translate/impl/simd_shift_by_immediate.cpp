@@ -42,6 +42,20 @@ enum class FloatConversionDirection {
     FloatToFixed,
 };
 
+/// x86Sim: whether a rounding shift to the right may go by RoundingShiftRight: the sum of what is left one bit earlier and 1
+/// fits, and the host has the shift
+bool RoundsInTwoShifts(size_t esize, u8 shift_amount, Signedness signedness) {
+    return shift_amount > 1 && (esize == 16 || esize == 32 || (esize == 64 && signedness == Signedness::Unsigned));
+}
+
+/// x86Sim: one bit less, plus 1, and that bit: shorter than to look for the last bit that is lost
+IR::U128 RoundingShiftRight(TranslatorVisitor& v, size_t esize, const IR::U128& operand, u8 shift_amount, Signedness signedness) {
+    const auto shift = [&](const IR::U128& a, u8 amount) {
+        return signedness == Signedness::Signed ? v.ir.VectorArithmeticShiftRight(esize, a, amount) : v.ir.VectorLogicalShiftRight(esize, a, amount);
+    };
+    return shift(v.ir.VectorSub(esize, shift(operand, shift_amount - 1), v.ir.VectorBroadcast(64, v.ir.Imm64(~u64(0)))), 1);
+}
+
 IR::U128 PerformRoundingCorrection(TranslatorVisitor& v, size_t esize, u64 round_value, IR::U128 original, IR::U128 shifted) {
     const IR::U128 round_const = v.ir.VectorBroadcast(esize, v.I(esize, round_value));
     const IR::U128 round_correction = v.ir.VectorEqual(esize, v.ir.VectorAnd(original, round_const), round_const);
@@ -64,14 +78,18 @@ bool ShiftRight(TranslatorVisitor& v, bool Q, Imm<4> immh, Imm<3> immb, Vec Vn, 
 
     const IR::U128 operand = v.V(datasize, Vn);
 
+    const bool two_shifts = rounding == Rounding::Round && RoundsInTwoShifts(esize, shift_amount, signedness);
     IR::U128 result = [&] {
+        if (two_shifts) {
+            return RoundingShiftRight(v, esize, operand, shift_amount, signedness);
+        }
         if (signedness == Signedness::Signed) {
             return v.ir.VectorArithmeticShiftRight(esize, operand, shift_amount);
         }
         return v.ir.VectorLogicalShiftRight(esize, operand, shift_amount);
     }();
 
-    if (rounding == Rounding::Round) {
+    if (rounding == Rounding::Round && !two_shifts) {
         const u64 round_value = 1ULL << (shift_amount - 1);
         result = PerformRoundingCorrection(v, esize, round_value, operand, result);
     }
@@ -102,14 +120,18 @@ bool ShiftRightNarrowing(TranslatorVisitor& v, bool Q, Imm<4> immh, Imm<3> immb,
 
     const IR::U128 operand = v.V(128, Vn);
 
+    const bool two_shifts = rounding == Rounding::Round && RoundsInTwoShifts(source_esize, shift_amount, signedness);
     IR::U128 wide_result = [&] {
+        if (two_shifts) {
+            return RoundingShiftRight(v, source_esize, operand, shift_amount, signedness);
+        }
         if (signedness == Signedness::Signed) {
             return v.ir.VectorArithmeticShiftRight(source_esize, operand, shift_amount);
         }
         return v.ir.VectorLogicalShiftRight(source_esize, operand, shift_amount);
     }();
 
-    if (rounding == Rounding::Round) {
+    if (rounding == Rounding::Round && !two_shifts) {
         const u64 round_value = 1ULL << (shift_amount - 1);
         wide_result = PerformRoundingCorrection(v, source_esize, round_value, operand, wide_result);
     }

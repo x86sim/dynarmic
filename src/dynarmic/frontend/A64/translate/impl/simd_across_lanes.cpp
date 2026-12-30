@@ -19,33 +19,12 @@ bool LongAdd(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Signedne
 
     const size_t esize = 8 << size.ZeroExtend();
     const size_t datasize = Q ? 128 : 64;
-    const size_t elements = datasize / esize;
 
+    // Sums of pairs hold every sum of all: 16 bytes add up to less than 2^16
     const IR::U128 operand = v.V(datasize, Vn);
-
-    const auto get_element = [&](IR::U128 vec, size_t element) {
-        const auto vec_element = v.ir.VectorGetElement(esize, vec, element);
-
-        if (sign == Signedness::Signed) {
-            return v.ir.SignExtendToLong(vec_element);
-        }
-
-        return v.ir.ZeroExtendToLong(vec_element);
-    };
-
-    IR::U64 sum = get_element(operand, 0);
-    for (size_t i = 1; i < elements; i++) {
-        sum = v.ir.Add(sum, get_element(operand, i));
-    }
-
-    if (size == 0b00) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantHalf(sum)));
-    } else if (size == 0b01) {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(v.ir.LeastSignificantWord(sum)));
-    } else {
-        v.V(datasize, Vd, v.ir.ZeroExtendToQuad(sum));
-    }
-
+    const IR::U128 pairs = sign == Signedness::Signed ? v.ir.VectorPairedAddSignedWiden(esize, operand)
+                                                      : v.ir.VectorPairedAddUnsignedWiden(esize, operand);
+    v.V(128, Vd, v.ir.VectorReduceAdd(2 * esize, pairs));
     return true;
 }
 

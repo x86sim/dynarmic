@@ -1162,6 +1162,10 @@ U128 IREmitter::VectorEor(const U128& a, const U128& b) {
     return Inst<U128>(Opcode::VectorEor, a, b);
 }
 
+U128 IREmitter::VectorDotProduct(bool is_signed, const U128& sum, const U128& a, const U128& b) {
+    return Inst<U128>(is_signed ? Opcode::VectorDotProductSigned8 : Opcode::VectorDotProductUnsigned8, sum, a, b);
+}
+
 U128 IREmitter::VectorEqual(size_t esize, const U128& a, const U128& b) {
     switch (esize) {
     case 8:
@@ -1428,6 +1432,10 @@ U128 IREmitter::VectorMultiplySignedWiden(size_t esize, const U128& a, const U12
         return Inst<U128>(Opcode::VectorMultiplySignedWiden32, a, b);
     }
     UNREACHABLE();
+}
+
+U128 IREmitter::VectorMultiplyWidenUpper16(bool is_signed, const U128& a, const U128& b) {
+    return Inst<U128>(is_signed ? Opcode::VectorMultiplySignedWidenUpper16 : Opcode::VectorMultiplyUnsignedWidenUpper16, a, b);
 }
 
 U128 IREmitter::VectorMultiplyUnsignedWiden(size_t esize, const U128& a, const U128& b) {

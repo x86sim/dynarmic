@@ -148,21 +148,43 @@ bool TranslatorVisitor::SQRDMULH_elt_1(Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> V
     return true;
 }
 
-bool TranslatorVisitor::SQDMULL_elt_1(Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+enum class SaturatedAccumulate {
+    None,
+    Add,
+    Subtract,
+};
+
+static bool SaturatedDoublingMultiplyLong(TranslatorVisitor& v, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, SaturatedAccumulate accumulate) {
     if (size == 0b00 || size == 0b11) {
-        return ReservedValue();
+        return v.ReservedValue();
     }
 
     const size_t esize = 8 << size.ZeroExtend();
     const auto [index, Vm] = Combine(size, H, L, M, Vmlo);
 
-    const IR::U128 operand1 = ir.ZeroExtendToQuad(ir.VectorGetElement(esize, V(128, Vn), 0));
-    const IR::U128 operand2 = V(128, Vm);
-    const IR::U128 broadcast = ir.VectorBroadcastElement(esize, operand2, index);
-    const IR::U128 result = ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, broadcast);
+    const IR::U128 operand1 = v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(esize, v.V(128, Vn), 0));
+    const IR::U128 broadcast = v.ir.VectorBroadcastElement(esize, v.V(128, Vm), index);
+    IR::U128 result = v.ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, broadcast);
+    if (accumulate != SaturatedAccumulate::None) {
+        const IR::U128 sum = v.ir.ZeroExtendToQuad(v.ir.VectorGetElement(2 * esize, v.V(128, Vd), 0));
+        result = accumulate == SaturatedAccumulate::Add ? v.ir.VectorSignedSaturatedAdd(2 * esize, sum, result)
+                                                        : v.ir.VectorSignedSaturatedSub(2 * esize, sum, result);
+    }
 
-    V(128, Vd, result);
+    v.V(128, Vd, result);
     return true;
+}
+
+bool TranslatorVisitor::SQDMULL_elt_1(Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, size, L, M, Vmlo, H, Vn, Vd, SaturatedAccumulate::None);
+}
+
+bool TranslatorVisitor::SQDMLAL_elt_1(Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, size, L, M, Vmlo, H, Vn, Vd, SaturatedAccumulate::Add);
+}
+
+bool TranslatorVisitor::SQDMLSL_elt_1(Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, size, L, M, Vmlo, H, Vn, Vd, SaturatedAccumulate::Subtract);
 }
 
 }  // namespace Dynarmic::A64

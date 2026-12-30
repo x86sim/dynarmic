@@ -244,6 +244,7 @@ public:
     U128 VectorDeinterleaveEvenLower(size_t esize, const U128& a, const U128& b);
     U128 VectorDeinterleaveOdd(size_t esize, const U128& a, const U128& b);
     U128 VectorDeinterleaveOddLower(size_t esize, const U128& a, const U128& b);
+    U128 VectorDotProduct(bool is_signed, const U128& sum, const U128& a, const U128& b);
     U128 VectorEqual(size_t esize, const U128& a, const U128& b);
     U128 VectorExtract(const U128& a, const U128& b, size_t position);
     U128 VectorExtractLower(const U128& a, const U128& b, size_t position);
@@ -271,6 +272,7 @@ public:
     U128 VectorMultiply(size_t esize, const U128& a, const U128& b);
     U128 VectorMultiplySignedWiden(size_t esize, const U128& a, const U128& b);
     U128 VectorMultiplyUnsignedWiden(size_t esize, const U128& a, const U128& b);
+    U128 VectorMultiplyWidenUpper16(bool is_signed, const U128& a, const U128& b);
     U128 VectorNarrow(size_t original_esize, const U128& a);
     U128 VectorNot(const U128& a);
     U128 VectorOr(const U128& a, const U128& b);

@@ -36,6 +36,9 @@ enum class HostFeature : u64 {
     // Zen-based BMI2
     FastBMI2 = 1ULL << 22,
 
+    // x86Sim: a new one goes into x86sim's tools/launcher/core/src/key.rs too (host_features), or no saved image is found
+    AVXVNNI = 1ULL << 23,
+
     // Orthographic AVX512 features on 128 and 256 vectors
     AVX512_Ortho = AVX512F | AVX512VL,
 

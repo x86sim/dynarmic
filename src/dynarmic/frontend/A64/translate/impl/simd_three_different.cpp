@@ -56,8 +56,12 @@ bool MultiplyLong(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec
     const size_t doubled_datasize = datasize * 2;
 
     IR::U128 result = [&] {
-        const auto reg_n = v.Vpart(datasize, Vn, Q);
-        const auto reg_m = v.Vpart(datasize, Vm, Q);
+        if (Q && esize == 16) {
+            return v.ir.VectorMultiplyWidenUpper16(sign == Signedness::Signed, v.V(128, Vn), v.V(128, Vm));
+        }
+        // (nothing reads the upper halves)
+        const auto reg_n = Q ? v.Vpart(datasize, Vn, 1) : v.V(128, Vn);
+        const auto reg_m = Q ? v.Vpart(datasize, Vm, 1) : v.V(128, Vm);
 
         return sign == Signedness::Signed
                  ? v.ir.VectorMultiplySignedWiden(esize, reg_n, reg_m)
@@ -237,20 +241,37 @@ bool TranslatorVisitor::USUBL(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return LongOperation(*this, Q, size, Vm, Vn, Vd, LongOperationBehavior::Subtraction, Signedness::Unsigned);
 }
 
-bool TranslatorVisitor::SQDMULL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+static bool SaturatedDoublingMultiplyLong(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, MultiplyLongBehavior behavior) {
     if (size == 0b00 || size == 0b11) {
-        return ReservedValue();
+        return v.ReservedValue();
     }
 
     const size_t esize = 8 << size.ZeroExtend();
     const size_t part = Q ? 1 : 0;
 
-    const IR::U128 operand1 = Vpart(64, Vn, part);
-    const IR::U128 operand2 = Vpart(64, Vm, part);
-    const IR::U128 result = ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, operand2);
+    const IR::U128 operand1 = v.Vpart(64, Vn, part);
+    const IR::U128 operand2 = v.Vpart(64, Vm, part);
+    IR::U128 result = v.ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, operand2);
+    if (behavior == MultiplyLongBehavior::Accumulate) {
+        result = v.ir.VectorSignedSaturatedAdd(2 * esize, v.V(128, Vd), result);
+    } else if (behavior == MultiplyLongBehavior::Subtract) {
+        result = v.ir.VectorSignedSaturatedSub(2 * esize, v.V(128, Vd), result);
+    }
 
-    V(128, Vd, result);
+    v.V(128, Vd, result);
     return true;
+}
+
+bool TranslatorVisitor::SQDMULL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, Q, size, Vm, Vn, Vd, MultiplyLongBehavior::None);
+}
+
+bool TranslatorVisitor::SQDMLAL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, Q, size, Vm, Vn, Vd, MultiplyLongBehavior::Accumulate);
+}
+
+bool TranslatorVisitor::SQDMLSL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    return SaturatedDoublingMultiplyLong(*this, Q, size, Vm, Vn, Vd, MultiplyLongBehavior::Subtract);
 }
 
 }  // namespace Dynarmic::A64
