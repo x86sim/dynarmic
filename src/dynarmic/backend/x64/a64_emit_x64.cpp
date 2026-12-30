@@ -608,7 +608,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
         }
 
         // Call the relevant Emit* member function.
-        if (flags_before || !EmitInPlace(ctx, iter)) switch (inst->GetOpcode()) {
+        if (!flags_before && EmitInPlace(ctx, iter)) {
+            flags_of_result = nullptr;  // its instruction sets them, also for an add that KeepsHostFlags (as an lea)
+        } else switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)            \
     case IR::Opcode::name:                 \
         A64EmitX64::Emit##name(ctx, inst); \

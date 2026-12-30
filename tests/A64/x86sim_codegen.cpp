@@ -977,3 +977,31 @@ TEST_CASE("x86Sim: a W register without a host register, written to another and 
     CHECK(phone.jit->GetRegister(19) == 206);
     CHECK(phone.jit->GetRegister(5) == 0);
 }
+
+// As Swift ends a step of its walk over a dictionary's bitmap: the add to x28, which has no host register, is done in memory and sets
+// the host flags, and the branch is of x23, not of its result
+TEST_CASE("x86Sim: a zero test after an add to a register in memory", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {
+        0xD10006E8,  // sub x8, x23, #1
+        0x8A170117,  // and x23, x8, x23
+        0x9100079C,  // add x28, x28, #1
+        0xB5000077,  // cbnz x23, +12
+        0xD2800024,  // mov x4, #1
+        kSvc,
+        0xD2800004,  // mov x4, #0
+        kSvc,
+    };
+    phone.Start();
+    for (const u64 bits : {1, 3, 8, 12}) {
+        for (const u64 count : {u64{0}, u64{5}, ~u64{0}}) {
+            phone.jit->SetRegister(23, bits);
+            phone.jit->SetRegister(28, count);
+            phone.Run(kCode);
+            INFO("bits " << bits << " count " << count);
+            CHECK(phone.jit->GetRegister(23) == (bits & (bits - 1)));
+            CHECK(phone.jit->GetRegister(28) == count + 1);
+            CHECK(phone.jit->GetRegister(4) == static_cast<u64>((bits & (bits - 1)) == 0));
+        }
+    }
+}
