@@ -669,6 +669,40 @@ TEST_CASE("x86Sim: code that a block of the image looked at for its flags change
     }
 }
 
+TEST_CASE("x86Sim: a block that got checks of its addresses is not in the image", "[a64][x86sim]") {
+    // The checks call the fallbacks, and those that no process has needed yet are not there: a retail phone's second start, the first
+    // with the translations of one before it, jumped into empty memory.
+    const std::string file = "x86sim_codegen_checked." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    const u64 lo = kCode, hi = kCode + 0x100;
+    const auto program = [](Phone& phone) {
+        phone.env.code = {0xF94000C5, 0x14000001, 0x910004E7, 0x14000001, kSvc};  // ldr x5, [x6]; b; add x7, x7, #1; b; svc
+        phone.Start();
+    };
+    const auto run = [](Phone& phone) {
+        phone.jit->SetRegister(6, 0x5A00'0000'0000'1000);
+        phone.jit->SetRegister(7, 0);
+        phone.Run(kCode);
+        CHECK(phone.jit->GetRegister(5) == Env::At(0x5A00'0000'0000'1000));
+        CHECK(phone.jit->GetRegister(7) == 1);
+    };
+    for (const bool image : {false, true}) {
+        CAPTURE(image);
+        Phone first;
+        program(first);
+        for (int i = 0; i < 12; i++) {
+            run(first);
+        }
+        REQUIRE(A64::Jit::GetMemoryReport(*first.shared).find(" 1 blocks checked") != std::string::npos);
+        REQUIRE(A64::Jit::SavePersistentCache(*first.shared, file, uuid.data(), 1, lo, hi) != 0);
+        Phone second;
+        program(second);
+        CHECK(A64::Jit::LoadPersistentCache(*second.shared, file, uuid.data(), 1, lo, hi, image) == 1);  // the add
+        std::remove(file.c_str());
+        run(second);
+    }
+}
+
 TEST_CASE("x86Sim: the image has each of its blocks, on any page, and no others", "[a64][x86sim]") {
     static constexpr u32 kPage = 0x1000 / 4;
     // the first and last word of a page, several on one, empty pages between them; then what the image lacks: before, between and
