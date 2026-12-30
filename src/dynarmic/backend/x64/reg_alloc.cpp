@@ -407,7 +407,7 @@ void RegAlloc::FreeStored(A64::Vec vec) {
 
 void RegAlloc::FreeStored(HostLoc loc, std::span<const HostLoc> order) {
     ForgetHome(loc);
-    if (!LocInfo(loc).HasLaterUses()) {
+    if (!std::as_const(*this).LocInfo(loc).HasLaterUses()) {
         return;
     }
     if (AllLocked(order)) {
@@ -916,7 +916,7 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
 // Of registers that all have values: the one whose value the instructions from here on need last. One that is in memory too makes room
 // without a store, so it does although it is needed a little sooner.
 HostLoc RegAlloc::NeededLast(std::span<const HostLoc> candidates) const {
-    constexpr size_t kFar = 48;
+    constexpr size_t kFar = 16;
     std::array<size_t, NonSpillHostLocCount> at;
     at.fill(kFar);
     size_t left = candidates.size();
