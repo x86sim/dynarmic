@@ -128,6 +128,31 @@ struct Jit::SharedCode final {
     A64EmitX64 emitter;
     Optimization::PolyfillOptions polyfill_options;
     std::recursive_mutex& mutex() { return emitter.shared_mutex; }
+    // x86Sim: how often each block that is not translated ran in the interpreter, for all threads: 32 KB a process. (It was a hash
+    // table of each thread's, which kept every block that ran once.) Sets of four: a new block takes the place of the one that ran
+    // least, so a warm one keeps its count however many cold ones pass. An entry is 24 bits of the location's hash and the count.
+    // No lock: a count lost to another thread, or two blocks with one entry, only move a translation. The idea of one small table
+    // is from github.com/YahiaAngelo/vphone-launcher.
+    static constexpr u32 kInterpRuns = 0xFF;
+    static constexpr size_t kInterpSets = 2048;
+    std::array<u32, kInterpSets * 4> interp_counts{};
+    u32& InterpCount(u64 location) {
+        const u64 hash = location * 0x9E3779B97F4A7C15;
+        const u32 tag = static_cast<u32>(hash >> 32) & ~kInterpRuns;
+        u32* const set = &interp_counts[(hash >> 21 & (kInterpSets - 1)) * 4];
+        u32* least = set;
+        for (u32* entry = set; entry != set + 4; entry++) {
+            const u32 e = __atomic_load_n(entry, __ATOMIC_RELAXED);
+            if (e != 0 && (e & ~kInterpRuns) == tag) {
+                return *entry;
+            }
+            if ((e & kInterpRuns) < (__atomic_load_n(least, __ATOMIC_RELAXED) & kInterpRuns)) {
+                least = entry;
+            }
+        }
+        __atomic_store_n(least, tag, __ATOMIC_RELAXED);
+        return *least;
+    }
     Jit::SharedStats stats;  // under mutex()
     // Bumped under mutex() on every shared Invalidate/Clear so a thread that translated IR
     // without the lock can detect a concurrent invalidation and discard that IR.
@@ -753,8 +778,7 @@ public:
     // Perf 1: initial-exec (no __tls_get_addr per LookupBlockThunk; 8 bytes of glibc's static TLS surplus)
     static thread_local Impl* t_running __attribute__((tls_model("initial-exec")));
 
-    // x86Sim: tiered translation (shared translations only). This thread's count of how often each block it found
-    // untranslated ran in the interpreter (a block warm on several threads is promoted a little later; no lock).
+    // x86Sim: tiered translation (shared translations only), by SharedCode::InterpCount.
     // Whether the block at loc runs there this time: not single-stepped, not the inline objc_msgSend, fewer than
     // interpret_threshold runs. At the threshold it is promoted: GetBlock (translating) drops its count.
     bool pretranslating = false;
@@ -763,33 +787,22 @@ public:
         if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend || emitter.InStaticImage(loc)) {
             return false;  // (an AOT image block not registered yet: GetBlock's locked path registers it)
         }
-        auto it = interp_counts.find(loc.Value());
-        if (it == interp_counts.end()) {
-            // x86Sim RAM 14: blocks that ran once or twice stay here for good (a UI thread: ~500K, 12 MB of buckets
-            // per thread in SpringBoard). Past kInterpCountsMax, forget them: one that comes back runs in the
-            // interpreter up to interpret_threshold more times.
-            if (interp_counts.size() >= kInterpCountsMax) {
-                tsl::robin_map<u64, u32, PcHash>{}.swap(interp_counts);
-            }
-            it = interp_counts.insert({loc.Value(), 0}).first;
-        }
-        const size_t runs = it.value();
+        u32& count = shared->InterpCount(loc.Value());
+        const u32 seen = __atomic_load_n(&count, __ATOMIC_RELAXED);
+        const auto set_runs = [&](u32 runs) { __atomic_store_n(&count, (seen & ~SharedCode::kInterpRuns) | runs, __ATOMIC_RELAXED); };
+        const size_t runs = seen & SharedCode::kInterpRuns;
         if (runs >= conf.interpret_threshold) {
             // x86Sim: background translation: it goes on here until the other thread has it
-            if (!conf.start_background_translation || runs >= conf.interpret_threshold + conf.background_translation_patience ||
+            if (!conf.start_background_translation || runs == kTranslateNow || runs + 1 == kTranslateNow || runs >= conf.interpret_threshold + conf.background_translation_patience ||
                 (runs == conf.interpret_threshold && !shared->RequestTranslation(loc))) {
-                if (translating) {
-                    interp_counts.erase(it);
-                } else {
-                    it.value() = kTranslateNow;
-                }
+                set_runs(translating ? 0 : kTranslateNow);
                 return false;
             }
         }
-        it.value()++;
+        set_runs(static_cast<u32>(runs) + 1);
         return true;
     }
-    static constexpr u32 kTranslateNow = 1u << 30;
+    static constexpr u32 kTranslateNow = SharedCode::kInterpRuns;
     CodePtr InterpStub() {
         CodePtr stub = shared->interp_stub.load(std::memory_order_acquire);
         if (!stub) {
@@ -832,7 +845,7 @@ public:
             insns_run = insns_run + n;
             const IR::LocationDescriptor next = GetCurrentLocation();
             if (r == InterpStop::Unsupported) {
-                interp_counts[next.Value()] = kTranslateNow;
+                __atomic_fetch_or(&shared->InterpCount(next.Value()), kTranslateNow, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&shared->stats.interp_unsupported, 1, __ATOMIC_RELAXED);
                 break;
             }
@@ -843,8 +856,6 @@ public:
         __atomic_fetch_add(&shared->stats.interp_blocks, blocks_run, __ATOMIC_RELAXED);
         __atomic_fetch_add(&shared->stats.interp_insns, insns_run, __ATOMIC_RELAXED);
     }
-    static constexpr size_t kInterpCountsMax = 64 * 1024;
-    tsl::robin_map<u64, u32, PcHash> interp_counts;  // x86Sim: WantInterpret
     sigjmp_buf* interp_leave = nullptr;  // x86Sim: set while InterpretBlock runs on this Jit's innermost Run
     bool InInterpreter() const {
         return interp_leave != nullptr;

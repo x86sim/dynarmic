@@ -75,7 +75,7 @@ EmitX64::LockFreeBlockMap::Table* EmitX64::LockFreeBlockMap::Alloc(size_t n) {
 }
 
 EmitX64::LockFreeBlockMap::LockFreeBlockMap() {
-    table.store(Alloc(size_t{1} << 14), std::memory_order_release);
+    table.store(Alloc(size_t{1} << 11), std::memory_order_release);  // most programs have few blocks of their own; it grows
 }
 
 EmitX64::LockFreeBlockMap::~LockFreeBlockMap() {
