@@ -818,6 +818,18 @@ TEST_CASE("x86Sim: a loop with a register map of its own, in which every access 
                 }
             }
             REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) >= 2);
+            // They come with the block that goes into the loop, not one by one, as from the list of an image's blocks
+            Phone again;
+            program(again);
+            size_t in_loop = 0;
+            for (const u64 d : A64::Jit::ReadPersistentDescriptors(file, uuid.data(), 0)) {
+                if (A64::LocationDescriptor{IR::LocationDescriptor{d}}.LoopHead()) {
+                    again.jit->Pretranslate(d);
+                    in_loop++;
+                }
+            }
+            CHECK(in_loop == 2);
+            CHECK(A64::Jit::GetSharedStats(*again.shared).blocks == 0);
         }
         Phone phone;
         program(phone);
