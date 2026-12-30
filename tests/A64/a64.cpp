@@ -2862,3 +2862,33 @@ TEST_CASE("A64: a pair of registers is one access", "[a64]") {
     CHECK(jit.GetRegister(21) == 0x1919'1919'1919'1919);
     CHECK(jit.GetRegister(22) == 0x2020'2020'2020'2020);
 }
+
+TEST_CASE("A64: FRINT of a NaN keeps the other registers", "[a64]") {
+    // With all host registers in use. The test is vphone-launcher's (MIT, github.com/YahiaAngelo/vphone-launcher)
+    for (const u32 frint : {0x1e24c000u, 0x1e64c000u}) {  // FRINTP Sd, Sn / FRINTP Dd, Dn
+        for (u32 live = 8; live <= 20; live++) {
+            A64TestEnv env;
+            A64::Jit jit{A64::UserConfig{&env}};
+            const auto double_all = [&] {
+                for (u32 i = 0; i < live; i++) {
+                    env.code_mem.emplace_back(0x4ea08400 | i << 16 | i << 5 | i);  // ADD Vi.4S, Vi.4S, Vi.4S
+                }
+            };
+            double_all();
+            env.code_mem.emplace_back(frint | 30 << 5 | 31);
+            double_all();
+            env.code_mem.emplace_back(0x14000000);  // B .
+            const auto lanes = [](u32 i, u64 times) { return Vector{0x0000000100000001 * times * (i + 1), 0x0000000100000001 * times * (i + 1)}; };
+            for (u32 i = 0; i < live; i++) {
+                jit.SetVector(i, lanes(i, 1));
+            }
+            jit.SetVector(30, frint == 0x1e24c000u ? Vector{0x7fc00001, 0} : Vector{0x7ff8000000000001, 0});
+            jit.SetPC(0);
+            env.ticks_left = env.code_mem.size();
+            jit.Run();
+            for (u32 i = 0; i < live; i++) {
+                REQUIRE(jit.GetVector(i) == lanes(i, 4));
+            }
+        }
+    }
+}

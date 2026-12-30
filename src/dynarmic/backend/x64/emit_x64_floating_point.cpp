@@ -271,13 +271,19 @@ void EmitPostProcessNaNs(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm op1, X
     code.jmp(end, code.T_NEAR);
 }
 
-template<size_t fsize, typename Function>
+// x86Sim: fn gets n_scratch registers. It must not take any itself: to make room the allocator can store another value, which the
+// way of a NaN would jump over (found by github.com/YahiaAngelo/vphone-launcher)
+template<size_t fsize, size_t n_scratch = 0, typename Function>
 void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     SharedLabel end = GenSharedLabel();
 
     Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+    std::array<Xbyak::Xmm, n_scratch> scratch;
+    for (Xbyak::Xmm& x : scratch) {
+        x = ctx.reg_alloc.ScratchXmm();
+    }
 
     if (!ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
         end = ProcessNaN<fsize>(code, ctx, result);
@@ -285,7 +291,7 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
     if constexpr (std::is_member_function_pointer_v<Function>) {
         (code.*fn)(result, result);
     } else {
-        fn(result);
+        fn(result, scratch);
     }
     if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
         // Do nothing
@@ -1184,14 +1190,12 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
     (void)round_imm;
     if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && (fsize == 32 || code.HasHostFeature(HostFeature::SSE42))) {
         if (fsize == 64) {
-            FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) {
-                const Xbyak::Xmm a = ctx.reg_alloc.ScratchXmm(), b = ctx.reg_alloc.ScratchXmm();
-                EmitFrint<64, false>(code, result, a, b, rounding_mode, exact);
+            FPTwoOp<64, 2>(code, ctx, inst, [&](Xbyak::Xmm result, const auto& scratch) {
+                EmitFrint<64, false>(code, result, scratch[0], scratch[1], rounding_mode, exact);
             });
         } else {
-            FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) {
-                const Xbyak::Xmm a = ctx.reg_alloc.ScratchXmm(), b = ctx.reg_alloc.ScratchXmm();
-                EmitFrint<32, false>(code, result, a, b, rounding_mode, exact);
+            FPTwoOp<32, 2>(code, ctx, inst, [&](Xbyak::Xmm result, const auto& scratch) {
+                EmitFrint<32, false>(code, result, scratch[0], scratch[1], rounding_mode, exact);
             });
         }
 
