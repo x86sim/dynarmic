@@ -1780,14 +1780,16 @@ void ShareConstants(const std::string& aot_path, const BlockOfCode& code) {
     close(fd);
 }
 
+constexpr u64 kHugePage = 2 * 1024 * 1024;
+
 // Speed 28: the shared relocated image (.map) on huge pages. A copy on tmpfs (X86SIM_A64_AOT_HUGE_DIR, default
 // /tmp/x86sim-a64-img: RAM; the container's /dev/shm is noexec) is filled through a MADV_HUGEPAGE mapping, so its
 // page-cache folios are 2 MB (the mounts are huge=advise); every process maps it MAP_PRIVATE with MADV_HUGEPAGE and
-// read faults map whole PMDs (the code region base is 2 MB aligned, so addresses and file offsets agree mod 2 MB).
+// read faults map whole PMDs (addresses and file offsets agree mod 2 MB: LoadPersistentCache's floor_u).
 // One copy per layout name; others in the directory are dropped when a new one is built (mapped ones stay alive
 // until their processes exit). X86SIM_A64_AOT_HUGE=0: map the .map file itself as before.
-// Speed 34: fills hp (huge-page tmpfs copy of the .map, after pad bytes: HugeImageFd) from mfd; false when it failed or got small pages.
-bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, u64 pad, u64 len) {
+// Speed 34: fills hp (huge-page tmpfs copy of the .map) from mfd; false when it failed or got small pages.
+bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, u64 len) {
     const std::string tmp = UniqueTmpPath(hp);
     // O_EXCL + 64-bit random suffix: safe across overlapping PID namespaces (#447)
     const int w = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -1799,9 +1801,9 @@ bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, 
     ok = m != MAP_FAILED;
     if (ok) {
         madvise(m, len, MADV_HUGEPAGE);
-        u64 done = pad;
+        u64 done = 0;
         while (done < len) {
-            const ssize_t n = pread(mfd, static_cast<u8*>(m) + done, std::min<u64>(len - done, 64ull << 20), static_cast<off_t>(done - pad));
+            const ssize_t n = pread(mfd, static_cast<u8*>(m) + done, std::min<u64>(len - done, 64ull << 20), static_cast<off_t>(done));
             if (n <= 0) {
                 break;
             }
@@ -1856,7 +1858,7 @@ bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, 
 // Speed 35: starts a64hugecopy MAP HP unless a fresh HP.building marker says one runs. A raw clone without CLONE_VM
 // and with no exit signal: the guest gets no SIGCHLD and its wait4(-1) never sees the child (only __WCLONE does);
 // a64hugecopy forks the copy away at once, so the wait here is short.
-void SpawnHugeCopy(const std::string& map_path, const std::string& hp, u64 pad) {
+void SpawnHugeCopy(const std::string& map_path, const std::string& hp) {
     struct stat ks {};
     if (stat((hp + ".building").c_str(), &ks) == 0 && time(nullptr) - ks.st_mtime < 300) {
         return;
@@ -1870,8 +1872,7 @@ void SpawnHugeCopy(const std::string& map_path, const std::string& hp, u64 pad) 
     if (access(helper.c_str(), X_OK) != 0) {
         return;
     }
-    const std::string pad_s = std::to_string(pad);
-    const char* argv[] = {helper.c_str(), map_path.c_str(), hp.c_str(), pad_s.c_str(), nullptr};
+    const char* argv[] = {helper.c_str(), map_path.c_str(), hp.c_str(), nullptr};
     const char* envp[] = {nullptr};
     const long pid = syscall(SYS_clone, CLONE_VFORK, 0, 0, 0, 0);
     if (pid == 0) {
@@ -1886,10 +1887,8 @@ void SpawnHugeCopy(const std::string& map_path, const std::string& hp, u64 pad) 
     }
 }
 
-// Perf 12: pad = (image address - file offset) mod 2 MB. The copy holds that many bytes before the .map's, so the copy's
-// offsets line up with addresses modulo 2 MB and the kernel can map it with 2 MB pages (with offset 0x1000 at a page
-// that is not 2 MB-aligned it never could: the 2026-11-03 A/B ran entirely on 4 KB mappings of the copy).
-int HugeImageFd(const std::string& map_path, int mfd, u64 pad) {
+// The huge-page tmpfs copy of the .map, or -1
+int HugeImageFd(const std::string& map_path, int mfd) {
     // Off by default (2026-11-03 defaults A/B, 3 fresh boots each): no measurable speed win over the file mapping
     // (Settings cold 4.34-4.51 vs 4.26-4.32 s, boot and taps equal), and the tmpfs copy pins the whole image in RAM
     // (1216 MB) where the page cache holds only touched, reclaimable pages. X86SIM_A64_AOT_HUGE=1 turns it on.
@@ -1900,7 +1899,7 @@ int HugeImageFd(const std::string& map_path, int mfd, u64 pad) {
     if (mfd < 0 || fstat(mfd, &ms) != 0 || ms.st_size <= 0) {
         return -1;
     }
-    const u64 len = static_cast<u64>(ms.st_size) + pad;
+    const u64 len = static_cast<u64>(ms.st_size);
     const char* d = std::getenv("X86SIM_A64_AOT_HUGE_DIR");
     const std::string dir = d ? d : "/tmp/x86sim-a64-img";
     mkdir(dir.c_str(), 0755);
@@ -1925,7 +1924,7 @@ int HugeImageFd(const std::string& map_path, int mfd, u64 pad) {
     // inherits the mapping of the first one, which so has to be the copy's.
     static const bool fg = [] { const char* e = std::getenv("X86SIM_A64_AOT_HUGE_FG"); return e && std::atoi(e) == 1; }();
     if (!fg) {
-        SpawnHugeCopy(map_path, hp, pad);
+        SpawnHugeCopy(map_path, hp);
         return -1;
     }
     if (DIR* dp = opendir(dir.c_str())) {
@@ -1937,7 +1936,7 @@ int HugeImageFd(const std::string& map_path, int mfd, u64 pad) {
         }
         closedir(dp);
     }
-    if (!BuildHugeCopy(map_path, mfd, hp, pad, len)) {
+    if (!BuildHugeCopy(map_path, mfd, hp, len)) {
         return -1;
     }
     return open(hp.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1955,10 +1954,9 @@ static void ImageDontDump(void* m, size_t len) {
 }
 
 void* MapImageRange(const std::string& map_path, int mfd, u64 lo, u64 hi, off_t off) {
-    const u64 pad = (lo - static_cast<u64>(off)) & ((u64(1) << 21) - 1);
-    const int hfd = HugeImageFd(map_path, mfd, pad);
+    const int hfd = HugeImageFd(map_path, mfd);
     void* m = mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
-                   hfd >= 0 ? hfd : mfd, hfd >= 0 ? off + static_cast<off_t>(pad) : off);
+                   hfd >= 0 ? hfd : mfd, off);
     ImageDontDump(m, hi - lo);
     if (hfd >= 0) {
         if (m != MAP_FAILED) {
@@ -2056,7 +2054,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     // link/unlink or invalidation copies just that page).
     const u64 page = 4096;
     const u64 begin_u64 = reinterpret_cast<u64>(begin);
-    const u64 floor_u = begin_u64 & ~(page - 1);
+    // the .map's offset 0 is at 2 MB of the addresses, so the kernel can map its page cache's 2 MB pages as such
+    const u64 floor_u = begin_u64 & ~(kHugePage - 1);
     const u64 ceil_u = (begin_u64 + page - 1) & ~(page - 1);
     const u64 end_u64 = begin_u64 + hdr.code_size;
     const u64 end_ceil = (end_u64 + page - 1) & ~(page - 1);
@@ -2085,6 +2084,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             mix(b);
         }
         mix(prelude_size);
+        mix(floor_u);
         mix(cache_lo);
         mix(cache_hi);
         mix(reinterpret_cast<u64>(fallbacks_begin));
@@ -2440,22 +2440,28 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         const int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (wfd >= 0) {
             const u64 len = end_u64 - floor_u;
-            u64 done = 0;
+            u64 done = (begin_u64 & ~(page - 1)) - floor_u;  // nothing of the image lies before it
+            const bool ok = lseek(wfd, static_cast<off_t>(done), SEEK_SET) >= 0;
             // x86Sim Speed 19: all-zero 64 KB pieces (slot headroom, ~40% of the image) become holes: a sparse file
-            // that reads back the same
+            // that reads back the same. What lies between them is written up to the file's next 2 MB at a time, which
+            // the page cache takes as pages as large.
             constexpr u64 kPiece = 64 * 1024;
             static const u8 kZero[kPiece] = {};
             bool tail_hole = false;
-            while (done < len) {
-                const u64 want = std::min(kPiece, len - done);
+            const auto hole = [&](const u8* at, u64 size) { return size == kPiece && std::memcmp(at, kZero, kPiece) == 0; };
+            while (ok && done < len) {
+                u64 want = std::min(kPiece - done % kPiece, len - done);
                 const u8* src = reinterpret_cast<const u8*>(floor_u) + done;
-                if (want == kPiece && std::memcmp(src, kZero, kPiece) == 0) {
+                if (hole(src, want)) {
                     if (lseek(wfd, static_cast<off_t>(kPiece), SEEK_CUR) < 0) {
                         break;
                     }
                     done += kPiece;
                     tail_hole = true;
                     continue;
+                }
+                for (u64 more; (done + want) % kHugePage != 0 && (more = std::min(kPiece, len - done - want)) != 0 && !hole(src + want, more);) {
+                    want += more;
                 }
                 const ssize_t n = write(wfd, src, want);
                 if (n <= 0) {
