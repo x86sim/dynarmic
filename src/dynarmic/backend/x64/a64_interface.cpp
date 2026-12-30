@@ -409,6 +409,8 @@ public:
             if (conf.shared_translations && conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
                 jit_state.excl_address_ptr = &jit_state.own_excl_address;
                 jit_state.excl_value_ptr = jit_state.own_excl_value;
+                alignas(64) static std::array<u32, A64JitState::kExclVersions> versions{};
+                jit_state.excl_versions = jit_state.own_excl_version_ptr = versions.data();
             }
         }
         emitter.AddThread(jit_state);
@@ -615,6 +617,7 @@ public:
         fresh.excl_value_ptr = jit_state.excl_value_ptr;
         fresh.excl_lock_ptr = jit_state.excl_lock_ptr;
         fresh.excl_addresses_base = jit_state.excl_addresses_base;
+        fresh.excl_versions = fresh.own_excl_version_ptr = jit_state.excl_versions;
         fresh.nan_traps = jit_state.nan_traps;
         fresh.SetFpcr(0);
         jit_state = fresh;  // own_excl_* live in jit_state itself, so excl_*_ptr stay valid
