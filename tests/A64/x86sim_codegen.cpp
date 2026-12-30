@@ -810,7 +810,7 @@ TEST_CASE("x86Sim: a block of the image that is translated again leaves those be
     for (const u64 d : A64::Jit::GetDynamicDescriptors(*phone.shared, lo, hi)) {
         live.push_back(((d & ((u64{1} << 56) - 1)) - kCode) / 4);
     }
-    CHECK(std::count(live.begin(), live.end(), 7) == 1);
+    CHECK(A64::Jit::GetSharedStats(*phone.shared).checked_retranslations == 1);
     for (const u32 w : {0, 2, 3, 4, 5, 6}) {
         CAPTURE(w);
         CHECK(std::count(live.begin(), live.end(), w) == 0);
