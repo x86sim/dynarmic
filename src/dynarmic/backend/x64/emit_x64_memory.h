@@ -431,6 +431,65 @@ bool OwnReservation(const EmitContext& ctx) {
     }
 }
 
+// x86Sim: see A64JitState::excl_versions
+template<typename EmitContext>
+bool ExclusiveVersions(const EmitContext& ctx) {
+    if constexpr (requires { ctx.conf.exclusives_by_value; }) {
+        const auto [first, second] = ctx.conf.exclusives_by_value;
+        const u64 pc = ctx.Location().PC();
+        return SharedTranslations(ctx.conf) && ctx.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && !(pc >= first && pc < second);
+    } else {
+        return false;
+    }
+}
+
+// Before the load of an LDXR
+inline void EmitExclusiveVersionRead(BlockOfCode& code, Xbyak::Reg64 vaddr, Xbyak::Reg64 tmp) {
+    code.mov(tmp, vaddr);
+    code.shr(tmp, 2);  // 16 bytes have a version
+    code.and_(tmp.cvt32(), static_cast<u32>((A64JitState::kExclVersions - 1) * sizeof(u32)));
+    code.add(tmp, qword[r15 + JSO(excl_versions)]);
+    code.mov(qword[r15 + JSO(own_excl_version_ptr)], tmp);
+    code.mov(tmp.cvt32(), dword[tmp]);
+    code.and_(tmp.cvt32(), -2);  // one of a store under way never comes back
+    code.mov(dword[r15 + JSO(own_excl_version)], tmp.cvt32());
+}
+
+// Before the store of an STXR: eax, pointer and next are lost, and next is what EmitExclusiveVersionEnd needs
+inline void EmitExclusiveVersionBegin(BlockOfCode& code, Xbyak::Reg64 pointer, Xbyak::Reg32 next, Xbyak::Label& other) {
+    code.mov(eax, dword[r15 + JSO(own_excl_version)]);
+    code.mov(pointer, qword[r15 + JSO(own_excl_version_ptr)]);
+    code.lea(next, ptr[rax + 1]);
+    code.lock();
+    code.cmpxchg(dword[pointer], next);
+    code.jne(other, code.T_NEAR);
+}
+
+inline void EmitExclusiveVersionEnd(BlockOfCode& code, Xbyak::Reg64 pointer, Xbyak::Reg32 next) {
+    code.inc(next);
+    code.mov(dword[pointer], next);
+}
+
+// It is another version, in eax: the STXR fails
+inline void EmitExclusiveVersionOther(BlockOfCode& code, Xbyak::Reg64 pointer, Xbyak::Reg32 next) {
+    Xbyak::Label first, end;
+    code.test(al, 1);
+    code.jz(end);
+    code.pause();
+    code.cmp(eax, dword[r15 + JSO(excl_held_version)]);
+    code.jne(first);
+    code.dec(dword[r15 + JSO(excl_held_tries)]);
+    code.jnz(end);
+    code.lea(next, ptr[rax + 1]);
+    code.lock();
+    code.cmpxchg(dword[pointer], next);
+    code.jmp(end);
+    code.L(first);
+    code.mov(dword[r15 + JSO(excl_held_version)], eax);
+    code.mov(dword[r15 + JSO(excl_held_tries)], A64JitState::kExclHeldTries);
+    code.L(end);
+}
+
 template<typename UserConfig>
 Xbyak::RegExp EmitExclusiveSlot(BlockOfCode& code, const UserConfig& conf, std::optional<Xbyak::Reg64> tmp, bool value) {
     if (!tmp) {

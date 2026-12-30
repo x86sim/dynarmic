@@ -496,6 +496,9 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
 
     code.mov(code.byte[r15 + AxxJSO(exclusive_state)], u8(1));
     code.mov(qword[EmitExclusiveSlot(code, conf, tmp, false)], vaddr);
+    if (ExclusiveVersions(ctx)) {
+        EmitExclusiveVersionRead(code, vaddr, bitsize == 128 ? rax : Xbyak::Reg64{value_idx});
+    }
 
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
     if (fastmem_marker) {
@@ -573,13 +576,17 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
     // For the check of the address, which is only on one of the ways through this code: no register can be taken there
     const auto address_tmp = !tmp && ctx.checked_memory ? std::optional{ctx.reg_alloc.ScratchGpr()} : tmp;
 
+    const bool versions = ExclusiveVersions(ctx);
+    const Xbyak::Reg64 version_ptr = !versions || bitsize == 128 ? rbx : ctx.reg_alloc.ScratchGpr();
+    const Xbyak::Reg32 next_version = !versions || bitsize == 128 ? ecx : ctx.reg_alloc.ScratchGpr().cvt32();
+
     const auto wrapped_fn = exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value.getIdx())];
 
     if (tmp) {
         EmitExclusiveLock(code, conf, *tmp, eax);
     }
 
-    SharedLabel end = GenSharedLabel();
+    SharedLabel end = GenSharedLabel(), stored = GenSharedLabel();
 
     const auto address_slot = EmitExclusiveSlot(code, conf, tmp, false);
     code.mov(status, u32(1));
@@ -593,6 +600,16 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
     }
 
     code.mov(code.byte[r15 + AxxJSO(exclusive_state)], u8(0));
+    if (versions) {
+        SharedLabel other = GenSharedLabel();
+        EmitExclusiveVersionBegin(code, version_ptr, next_version, *other);
+        ctx.deferred_emits.emplace_back([=, this] {
+            code.L(*other);
+            EmitExclusiveVersionOther(code, version_ptr, next_version);
+            code.mov(status, u32(1));
+            code.jmp(*end, code.T_NEAR);
+        });
+    }
     const auto value_slot = EmitExclusiveSlot(code, conf, tmp, true);
 
     if constexpr (bitsize == 128) {
@@ -667,13 +684,23 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
             code.cmp(al, 0);
             code.setz(status.cvt8());
             code.movzx(status.cvt32(), status.cvt8());
-            code.jmp(*end, code.T_NEAR);
+            code.jmp(*stored, code.T_NEAR);
         });
     } else {
         CallFallback(wrapped_fn);
         code.cmp(al, 0);
         code.setz(status.cvt8());
         code.movzx(status.cvt32(), status.cvt8());
+    }
+
+    code.L(*stored);
+    if (versions) {
+        if constexpr (bitsize == 128) {  // cmpxchg16b had both registers
+            code.mov(version_ptr, qword[r15 + JSO(own_excl_version_ptr)]);
+            code.mov(next_version, dword[r15 + JSO(own_excl_version)]);
+            code.inc(next_version);
+        }
+        EmitExclusiveVersionEnd(code, version_ptr, next_version);
     }
 
     code.L(*end);

@@ -118,6 +118,19 @@ struct A64JitState {
     // shared by two threads, and without the lock one thread's STXR could compare against the other's LDXR value)
     alignas(16) std::uint64_t own_excl_value[2]{};
     std::uint64_t own_excl_address = 0;
+    // x86Sim: ... and the value alone does not tell memory that was changed and changed back, on which lock-free lists
+    // without a counter rely (libplatform's OSAtomicDequeue). So an STXR also needs the version that its LDXR saw, of the
+    // process's table of versions by address, and makes it a new one. It is odd while the store is under way. A thread
+    // can be stopped for long right then, by a signal whose handler runs guest code or by a fork that leaves it behind: who
+    // finds the same odd version kExclHeldTries times in a row ends it. That takes about 0.1 s, far more than a thread
+    // waits for a processor: the store may still come, and nothing keeps it from memory that was changed back.
+    static constexpr size_t kExclVersions = 1024;
+    static constexpr u32 kExclHeldTries = 1 << 21;
+    u32* excl_versions = nullptr;
+    u32* own_excl_version_ptr = nullptr;
+    u32 own_excl_version = 0;
+    u32 excl_held_version = 0;
+    u32 excl_held_tries = 0;
 
     // x86Sim shared translations: guest calls and returns are host calls and returns
     // (A64EmitX64::EmitCallTerminal). rsp of the running RunCode with no guest call on it, and how far calls may push it

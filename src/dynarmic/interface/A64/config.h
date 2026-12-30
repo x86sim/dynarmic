@@ -430,6 +430,12 @@ struct UserConfig {
     /// them (Dart's identity stub).
     std::array<std::pair<std::uint64_t, std::uint64_t>, 3> no_flags_returned{};
 
+    /// x86Sim: guest code, [first, second), whose STXR only compares the memory's value to what its LDXR read, with shared_translations
+    /// and Unsafe_IgnoreGlobalMonitor. Elsewhere an STXR fails also when another one changed the memory and it was changed back, on
+    /// which lists without a counter rely. For code that has no such lists, and all of an address's exclusives: libobjc's retain and
+    /// release take half as long again with it.
+    std::pair<std::uint64_t, std::uint64_t> exclusives_by_value{};
+
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).
     bool halt_check_all_links = false;
