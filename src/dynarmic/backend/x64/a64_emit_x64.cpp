@@ -199,8 +199,9 @@ void A64EmitX64::TranslateAgain(u64 rip, tsl::robin_set<u64>& blocks) {
         std::fprintf(stderr, "dynarmic: site %#llx faulted %llu times: block %#llx retranslated with a check\n",
                      (unsigned long long)rip, (unsigned long long)fault_sites[rip], (unsigned long long)A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC());
     }
+    const auto joined = JoinedBefore(IR::LocationDescriptor{*loc});  // (before the unlinking, which has a jump again where a nop was)
     InvalidateBasicBlocks({IR::LocationDescriptor{*loc}});
-    for (const auto& before : JoinedBefore(IR::LocationDescriptor{*loc})) {
+    for (const auto& before : joined) {
         InvalidateBasicBlocks({before});
     }
     if (shared_invalidate_gen) {
@@ -574,6 +575,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
         }
 
         reg_alloc.result_hint = ResultHint(block, iter);
+        reg_alloc.SetPosition(block, *inst);
 
         // The host flags of a result last as long as what follows only moves values, which it does without xor then
         if (flags_of_result) {
@@ -1009,14 +1011,25 @@ std::optional<HostLoc> A64EmitX64::VecHint(IR::Block& block, IR::Block::iterator
 // Lets `block` start where the final jump of the block emitted right before it is, when that jump goes to it. What makes the
 // image forget blocks when guest code changes (InvalidateCacheRanges) takes every block that starts up to kCachedBlockReach
 // before the change: all blocks that run into each other have to lie within that, in ascending order. Not after a call: what
-// it calls may change the guest code after it, and only a jump there can be unlinked for the return.
+// it calls may change the guest code after it, and only a jump there can be unlinked for the return. There, and in code that threads
+// already run, the jump stays (false).
 bool A64EmitX64::JoinFinalJump(const IR::Block& block) {
     const u64 pc = A64::LocationDescriptor{block.Location()}.PC();
-    if (!aot_successors || !final_jump || final_jump->after_call || final_jump->target != block.Location() || final_jump->site + 5 != code.getCurr<const u8*>() || final_jump->start[-1] == 0xCC ||
-        pc <= A64::LocationDescriptor{final_jump->block}.PC() || A64::LocationDescriptor{block.EndLocation()}.PC() - final_jump->chain_pc > kCachedBlockReach) {
+    if (!final_jump || final_jump->target != block.Location() || final_jump->site + 5 != code.getCurr<const u8*>()) {
         return false;
     }
-    auto& before = block_descriptors.find(final_jump->block).value();
+    const auto found = block_descriptors.find(final_jump->block);
+    if (found == block_descriptors.end()) {
+        return false;  // invalidated since
+    }
+    auto& before = found.value();
+    if (!aot_successors || final_jump->after_call || final_jump->start[-1] == 0xCC ||
+        pc <= A64::LocationDescriptor{final_jump->block}.PC() || A64::LocationDescriptor{block.EndLocation()}.PC() - final_jump->chain_pc > kCachedBlockReach) {
+        // The jump stays, and is a nop once this block is there to run into (WriteRel32). This one starts where the int3 behind it was.
+        code.SetCodePtr(final_jump->site + 4);
+        before.size--;
+        return false;
+    }
     patch_information.DropLast(final_jump->target);
     patch_information.Add(final_jump->target, PatchInformation::JOINED, before.entrypoint,
                           static_cast<s32>(final_jump->site + final_jump->stub - static_cast<const u8*>(before.entrypoint)));
@@ -1485,7 +1498,11 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             continue;
         }
         const s32 to_stub = (static_cast<s32>(l.kind_stub) >> 8) - 4;
-        std::memcpy(slab.data() + (l.site_off - base_off), &to_stub, 4);
+        u8* const site = slab.data() + (l.site_off - base_off);
+        if (site[-1] == kNop5[0]) {
+            site[-1] = 0xE9;
+        }
+        std::memcpy(site, &to_stub, 4);
     }
     std::vector<u8> pool(static_cast<size_t>(code.GetConstantPoolUsedBytes()));
     if (!pool.empty() && pool.size() <= code.GetConstantPoolTotalBytes()) {
@@ -3553,6 +3570,7 @@ void A64EmitX64::EmitA64GetS(A64EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
     code.movd(result, addr);
     ctx.reg_alloc.DefineValue(inst, result);
+    ctx.reg_alloc.SetHome(result, vec, 32);
     ctx.upper_zero.emplace_back(inst, 32);
 }
 
@@ -3589,6 +3607,7 @@ void A64EmitX64::EmitA64GetQ(A64EmitContext& ctx, IR::Inst* inst) {
     }
     code.movaps(result, addr);
     ctx.reg_alloc.DefineValue(inst, result);
+    ctx.reg_alloc.SetHome(result, vec, 128);
 }
 
 void A64EmitX64::EmitA64GetSP(A64EmitContext& ctx, IR::Inst* inst) {
@@ -3807,12 +3826,23 @@ void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
+    ctx.reg_alloc.FreeStored(vec);
+    if (ctx.IsUpperZero(inst->GetArg(1), 32) && args[1].IsInXmm()) {
+        const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[1]);
+        code.movaps(addr, value);
+        ctx.reg_alloc.SetHome(value, vec, 128);
+        return;
+    }
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
     const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
-    // TODO: Optimize
-    code.pxor(tmp, tmp);
-    code.movss(tmp, to_store);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vinsertps(tmp, to_store, to_store, 0b00001110);
+    } else {
+        code.pxor(tmp, tmp);
+        code.movss(tmp, to_store);
+    }
     code.movaps(addr, tmp);
+    ctx.reg_alloc.SetHome(to_store, vec, 32);
 }
 
 void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
@@ -3823,12 +3853,18 @@ void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
-    const Xbyak::Xmm to_store = ctx.reg_alloc.UseScratchXmm(args[1]);
-    const bool has_zeros = !inst->GetArg(1).IsImmediate() && inst->GetArg(1).GetInst()->GetOpcode() == IR::Opcode::VectorZeroUpper;  // as TranslatorVisitor::V makes them
-    if (!has_zeros) {
-        code.movq(to_store, to_store);
+    ctx.reg_alloc.FreeStored(vec);
+    const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[1]);
+    const bool has_zeros = !inst->GetArg(1).IsImmediate() && (inst->GetArg(1).GetInst()->GetOpcode() == IR::Opcode::VectorZeroUpper || ctx.IsUpperZero(inst->GetArg(1), 64));
+    if (has_zeros) {
+        code.movaps(addr, value);
+        ctx.reg_alloc.SetHome(value, vec, 128);
+        return;
     }
+    const Xbyak::Xmm to_store = ctx.reg_alloc.ScratchXmm();
+    code.HasHostFeature(HostFeature::AVX) ? code.vmovq(to_store, value) : code.movq(to_store, value);
     code.movaps(addr, to_store);
+    ctx.reg_alloc.SetHome(value, vec, 64);
 }
 
 void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
@@ -3839,8 +3875,10 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[r15 + JSO(vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
+    ctx.reg_alloc.FreeStored(vec);
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
     code.movaps(addr, to_store);
+    ctx.reg_alloc.SetHome(to_store, vec, 128);
 }
 
 void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
@@ -4320,8 +4358,9 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     }
     const size_t opcode = op >= 0 ? 2 : 1;
     const u8* const start = code.getCurr();
-    if (size_t at = (reinterpret_cast<u64>(start) + opcode) & 7; at > 4) {  // the store has to be atomic
-        for (; at < 8; at++) {
+    // The store has to be atomic: of the displacement, or of a whole jump, which may become a nop (WriteRel32)
+    if (op == kJmp ? !IsWithin8(reinterpret_cast<u64>(start)) : ((reinterpret_cast<u64>(start) + opcode) & 7) > 4) {
+        for (size_t at = (reinterpret_cast<u64>(start) + (op == kJmp ? 0 : opcode)) & 7; at < 8; at++) {
             code.db(kLinkPadding);
         }
     }
@@ -4405,7 +4444,13 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
         }
         return;
     }
-    if (const auto to = to_then; to && !(to_else && pc(*to_then) < pc(*to_else))) {
+    // The final jump goes to what most likely comes right behind (JoinFinalJump): the nearer side, or the one that has no code yet. (The
+    // image's builder has an order of its own.)
+    bool jumps_to_then = to_then && !(to_else && pc(*to_then) < pc(*to_else));
+    if (to_then && to_else && !aot_successors && GetBasicBlock(*to_then).has_value() != GetBasicBlock(*to_else).has_value()) {
+        jumps_to_then = GetBasicBlock(*to_then).has_value();
+    }
+    if (const auto to = to_then; jumps_to_then) {
         EmitRel32Link(cc, *to);
         EmitTerminal(else_, initial_location, is_single_step);
     } else if (const auto to = to_else) {

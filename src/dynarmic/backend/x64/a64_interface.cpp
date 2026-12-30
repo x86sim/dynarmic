@@ -468,10 +468,11 @@ public:
         in_background = pretranslating = true;
         std::unique_lock lock{b.mutex};
         while (!b.stopped) {
-            // A guest that starts something asks every few microseconds: a short nap saves it most of the wake-ups.
-            for (int naps = 0; naps < 20 && b.wanted.empty() && !b.stopped; naps++) {
+            // A guest that starts something asks every few microseconds: a short nap saves it most of the wake-ups. Longer ones follow, as
+            // each wakes this thread for nothing if the guest is done.
+            for (auto nap = std::chrono::microseconds(100); nap < std::chrono::milliseconds(2) && b.wanted.empty() && !b.stopped; nap *= 2) {
                 lock.unlock();
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                std::this_thread::sleep_for(nap);
                 lock.lock();
             }
             if (b.wanted.empty() && !b.stopped) {

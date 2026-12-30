@@ -19,12 +19,14 @@
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/hostloc.h"
 #include "dynarmic/backend/x64/oparg.h"
+#include "dynarmic/frontend/A64/a64_types.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/value.h"
 
 namespace Dynarmic::IR {
 enum class AccType;
+class Block;
 }  // namespace Dynarmic::IR
 
 namespace Dynarmic::Backend::X64 {
@@ -56,9 +58,9 @@ public:
 
     void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const;
 
-    /// The guest register whose place in the JitState has this value as well (RegAlloc::SetHome), and how many bits of it: what was
-    /// loaded as a W register is zero-extended here, but not there
-    std::optional<std::uint8_t> home;
+    /// Where in memory this value is as well: the place of a guest register in the JitState (RegAlloc::SetHome) or a spill slot. And how
+    /// many bits of it: what was loaded as a W register is zero-extended here, but not there
+    std::optional<HostLoc> home;
     std::uint8_t home_bits = 0;
 
 private:
@@ -161,13 +163,17 @@ public:
     bool IsStoredIn(const Argument& arg, size_t guest) const;
     bool IsStoredIn(const IR::Inst* value, size_t guest) const { return ValueLocation(value) == HostLocGuest(guest); }
     /// reg's value was just stored to the guest register's place: when it has to make room it goes there, without a store
-    void SetHome(const Xbyak::Reg64& reg, size_t guest) {
-        HostLocInfo& info = LocInfo(static_cast<HostLoc>(reg.getIdx()));
-        info.home = static_cast<std::uint8_t>(guest);
-        info.home_bits = 64;
-    }
-    void ForgetHome(size_t guest);
+    void SetHome(const Xbyak::Reg64& reg, size_t guest) { SetHome(static_cast<HostLoc>(reg.getIdx()), HostLocGuest(guest), 64); }
+    void SetHome(const Xbyak::Xmm& reg, A64::Vec vec, size_t bits) { SetHome(HostLocXmmIdx(reg.getIdx()), HostLocGuestVec(static_cast<size_t>(vec)), bits); }
+    void ForgetHome(size_t guest) { ForgetHome(HostLocGuest(guest)); }
     void ForgetHomes();
+    /// Before a vector register's place in the JitState is written, as FreeStored
+    void FreeStored(A64::Vec vec);
+    /// The instruction that registers are asked for from now on: what is needed soon after it stays in a register
+    void SetPosition(IR::Block& in, IR::Inst& at) {
+        block = &in;
+        position = &at;
+    }
     /// For a value that nothing reads
     void DefineUnread(IR::Inst* inst);
     bool IsIn(const Argument& arg, const Xbyak::Reg& reg) const;
@@ -235,6 +241,9 @@ private:
     bool in_host_call = false;
     bool* host_call_flag = nullptr;
 
+    IR::Block* block = nullptr;
+    IR::Inst* position = nullptr;
+    HostLoc NeededLast(std::span<const HostLoc> candidates) const;
     HostLoc SelectARegister(std::span<const HostLoc> desired_locations) const;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
 
@@ -257,6 +266,9 @@ private:
     void Exchange(HostLoc a, HostLoc b);
     void MoveOutOfTheWay(HostLoc reg);
 
+    void SetHome(HostLoc loc, HostLoc home, size_t bits);
+    void ForgetHome(HostLoc home);
+    void FreeStored(HostLoc loc, std::span<const HostLoc> order);
     void SpillRegister(HostLoc loc);
     HostLoc FindFreeSpill() const;
     bool GoHome(HostLoc loc);
@@ -291,6 +303,7 @@ private:
 
     Xbyak::Address SpillToOpArg(HostLoc loc);
     Xbyak::Address GuestToOpArg(HostLoc loc);
+    Xbyak::Address GuestVecToOpArg(HostLoc loc, size_t bit_width);
 };
 
 }  // namespace Dynarmic::Backend::X64

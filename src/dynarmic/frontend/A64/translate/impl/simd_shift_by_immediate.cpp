@@ -156,7 +156,7 @@ bool ShiftLeftLong(TranslatorVisitor& v, bool Q, Imm<4> immh, Imm<3> immb, Vec V
         }
         return v.ir.VectorZeroExtend(esize, operand);
     }();
-    const IR::U128 result = v.ir.VectorLogicalShiftLeft(2 * esize, expanded_operand, shift_amount);
+    const IR::U128 result = shift_amount == 0 ? expanded_operand : v.ir.VectorLogicalShiftLeft(2 * esize, expanded_operand, shift_amount);  // (SXTL, UXTL)
 
     v.V(2 * datasize, Vd, result);
     return true;

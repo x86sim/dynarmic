@@ -80,6 +80,8 @@ struct EmitContext {
     // x86Sim: an invalid operation raises an exception, whose handler (nan_trap.cpp) gives vadd, vsub, vmul, vdiv and vsqrt the
     // result of the guest's instruction. They have its operands in its order then: of two quiet NaNs x86 and ARM take the first.
     bool nan_traps = false;
+    // ... and a compare of this predicate comes before a fused multiply-add, for its exception only: the handler does both.
+    static constexpr u8 unordered_signalling = 0x13;
 
     // x86Sim: instructions that set the guest's flags in the host flags only, as nothing reads them once those are gone
     // (A64EmitX64::FindUnreadFlags): GetNZCVFromOp or FPCompare, and the SetNZCV after it
@@ -569,6 +571,10 @@ protected:
     void PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, s32 stub = 0);
     // x86Sim: links a REL32 site, or sends it to its stub (nullptr, or out of reach)
     static void WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub);
+    /// ... whose displacement, which means nothing, is an int3: as that ends a block whose jump may come back (A64EmitX64::RunsIntoNext)
+    static constexpr std::array<u8, 5> kNop5{0x0F, 0x1F, 0x44, 0x00, 0xCC};
+    /// Whether the five bytes of a jump at `opcode` are within 8 aligned ones
+    static constexpr bool IsWithin8(u64 opcode) { return (opcode & 7) <= 3; }
 };
 
 }  // namespace Dynarmic::Backend::X64

@@ -367,10 +367,12 @@ void A64EmitX64::FindPairMoves(A64EmitContext& ctx) {
             split(it);
             before.reset();
             break;
+        case IR::Opcode::VectorBroadcast32:
+        case IR::Opcode::VectorBroadcast64:
         case IR::Opcode::ZeroExtendLongToQuad: {
             const IR::Value v = it->GetArg(0);
             const IR::Inst* const load = v.IsImmediate() ? nullptr : ctx.ComputedAtUse(v) ? v.GetInst()->GetArg(0).GetInst() : v.GetInst();
-            if (load && load->UseCount() == 1 && load->GetOpcode() == (ctx.ComputedAtUse(v) ? IR::Opcode::A64ReadMemory32 : IR::Opcode::A64ReadMemory64) && !IsOrdered(load->GetArg(2).GetAccType())) {
+            if (load && load->UseCount() == 1 && load->GetOpcode() == (ctx.ComputedAtUse(v) || it->GetOpcode() == IR::Opcode::VectorBroadcast32 ? IR::Opcode::A64ReadMemory32 : IR::Opcode::A64ReadMemory64) && !IsOrdered(load->GetArg(2).GetAccType())) {
                 ctx.xmm_loads.push_back(load);
             }
             before.reset();

@@ -44,6 +44,7 @@ void A64GetSetElimination(IR::Block& block) {
         IR::Value register_value;
         TrackingType tracking_type;
         bool set_instruction_present = false;  // see pending_set
+        bool written = false;                  // register_value is all of the register: zeros above it
         Iterator last_set_instruction;
         // A write of a constant that is still pending but for the load `before`: a fault of that one is all that could show it
         Iterator constant_set{};
@@ -79,6 +80,7 @@ void A64GetSetElimination(IR::Block& block) {
         info.register_value = value;
         info.tracking_type = tracking_type;
         info.set_instruction_present = true;
+        info.written = true;
         info.last_set_instruction = set_inst;
         if (&info != &nzcv_info) {
             pending_set |= std::uint64_t{1} << index_of(info);
@@ -109,7 +111,7 @@ void A64GetSetElimination(IR::Block& block) {
         }
 
         // Only a W *write* says the upper half is zero; a value known from a W read says nothing about it.
-        if (info.tracking_type == TrackingType::W && tracking_type == TrackingType::X && info.set_instruction_present) {
+        if (info.tracking_type == TrackingType::W && tracking_type == TrackingType::X && info.written) {
             ir.SetInsertionPointBefore(get_inst);
             get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
             return;
@@ -117,6 +119,18 @@ void A64GetSetElimination(IR::Block& block) {
         if (info.tracking_type == TrackingType::X && tracking_type == TrackingType::W) {
             ir.SetInsertionPointBefore(get_inst);
             get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
+            return;
+        }
+        // The same for vectors, whose values may have something above a D written; what is written as a scalar has zeros there already
+        const bool wide = tracking_type == TrackingType::Q || tracking_type == TrackingType::D;
+        const bool extended = !info.register_value.IsImmediate() && info.register_value.GetInst()->GetOpcode() == IR::Opcode::ZeroExtendLongToQuad;
+        if (extended && wide && (info.written || info.tracking_type == TrackingType::Q)) {
+            get_inst->ReplaceUsesWith(info.register_value);
+            return;
+        }
+        if ((info.tracking_type == TrackingType::Q && tracking_type == TrackingType::D) || (info.written && info.tracking_type == TrackingType::D && tracking_type == TrackingType::Q)) {
+            ir.SetInsertionPointBefore(get_inst);
+            get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
             return;
         }
 
