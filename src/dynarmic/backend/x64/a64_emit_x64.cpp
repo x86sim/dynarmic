@@ -1631,13 +1631,14 @@ std::vector<u64> A64EmitX64::ReadPersistentDescriptors(const std::string& path, 
     }
     if (ok && (v5 || std::memcmp(hdr.magic, kPersistMagic, 8) == 0) &&
         (build_id == 0 || hdr.build_id == build_id) && std::memcmp(hdr.uuid, cache_uuid, 16) == 0) {
-        out.reserve(hdr.n_blocks);
-        for (u64 i = 0; i < hdr.n_blocks; i++) {
-            u64 e[3];
-            if (std::fread(e, 8, 3, f) != 3) {
-                out.clear();
-                break;
-            }
+        // In the order of their code: a new image made from the list has the blocks that ran together next to each other.
+        std::vector<std::array<u64, 3>> entries(hdr.n_blocks);
+        if (std::fread(entries.data(), sizeof entries[0], entries.size(), f) != entries.size()) {
+            entries.clear();
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a[1] < b[1]; });
+        out.reserve(entries.size());
+        for (const auto& e : entries) {
             out.push_back(e[0]);
         }
     }

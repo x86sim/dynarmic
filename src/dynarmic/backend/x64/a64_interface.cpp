@@ -429,12 +429,23 @@ public:
     // x86Sim: pretranslation (the AOT builders) always translates: with the cold-code interpreter
     // (interpret_threshold) every block a builder asks for is new, so GetBlock handed out the interpreter stub and
     // every chunk came out empty (RAM 14: images of libsystem alone, every process translating its own code).
+    // The blocks of a loop with a register map of its own come with the block that goes into it (GetBlock). Asked for alone, one was
+    // translated without that map, and what goes into the loop then found it there: lists of an image's blocks have them, and first.
+    static bool ComesWithItsLoop(u64 location_descriptor) {
+        return A64::LocationDescriptor{IR::LocationDescriptor{location_descriptor}}.LoopHead().has_value();
+    }
     void Pretranslate(u64 location_descriptor) {
+        if (ComesWithItsLoop(location_descriptor)) {
+            return;
+        }
         pretranslating = true;
         GetBlock(IR::LocationDescriptor{location_descriptor});
         pretranslating = false;
     }
     bool PretranslateCollect(u64 location_descriptor, std::vector<u64>& successors) {
+        if (ComesWithItsLoop(location_descriptor)) {
+            return false;
+        }
         const u64 before = shared ? shared->stats.blocks : 0;
         emitter.aot_successors = &successors;
         pretranslating = true;
