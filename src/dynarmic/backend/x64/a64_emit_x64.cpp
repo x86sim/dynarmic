@@ -743,8 +743,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     // a missing one leads, finds blocks by the PC, and that is where it came from.
     const auto first_of_loop = enters_loop ? block_descriptors.find(IR::LocationDescriptor{descriptor.InLoop(descriptor.PC())}) : block_descriptors.end();
     const bool has_loop = !enters_loop || (first_of_loop != block_descriptors.end() && first_of_loop->second.persistable);
-    // Track persistable blocks (no host calls; PC filter applied at save time).
-    if (!ctx.has_host_call && !ctx.IsSingleStep() && has_loop) {
+    // Track persistable blocks (no host calls; PC filter applied at save time). One with checks of its addresses (checked_blocks) calls
+    // fallbacks itself, which exist only where a process needed them (MakeFallback): the processes that need the block translate it.
+    if (!ctx.has_host_call && !ctx.IsSingleStep() && !ctx.checked_memory && has_loop) {
         block_descriptors.find(descriptor).value().persistable = 1;
         bd.persistable = 1;
         if (far_pages.empty()) {
@@ -2259,15 +2260,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             fm_outside++;
         }
         fm_bound++;
-        // An access with a check of its address (checked_blocks) calls the fallback itself, right before where a fault goes on. Only a
-        // process's own translations have some. (Such code, like all that goes to the prelude, holds as the prelude's size matches.)
-        if (!lazy && fm.resume_off >= 5) {
-            const u8* const call = begin + static_cast<size_t>(fm.resume_off) - 5;
-            s32 rel;
-            std::memcpy(&rel, call + 1, sizeof(rel));
-            if (call[0] == 0xE8 && reinterpret_cast<u64>(call) + 5 + static_cast<u64>(static_cast<s64>(rel)) == reinterpret_cast<u64>(fn)) {
-                MakeFallback(reinterpret_cast<u64>(fn));
-            }
+        if (!FastmemUnchecked(conf)) {  // every access has a check of its address, and calls the fallback itself
+            MakeFallback(reinterpret_cast<u64>(fn));
         }
     }
     if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
@@ -2652,6 +2646,13 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     static_image.active = true;
     std::vector<u64> cbs(h.n_cbs);
     std::memcpy(cbs.data(), mb + o_cbs, h.n_cbs * 8);
+    if (!FastmemUnchecked(conf)) {  // as in LoadPersistentCache
+        code.EnableWriting();
+        for (const u64 callback : cbs) {
+            MakeFallback(callback & ~kInLoop);
+        }
+        code.DisableWriting();
+    }
     fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), h.n_fm, std::move(cbs));
     return true;
 }
