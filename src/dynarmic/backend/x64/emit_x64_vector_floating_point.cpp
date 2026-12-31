@@ -2218,6 +2218,123 @@ void EmitX64::EmitFPVectorPairedAddLower64(EmitContext& ctx, IR::Inst* inst) {
     });
 }
 
+// x86Sim: 1 / x (FRECPE) and 1 / sqrt(x) (FRSQRTE) as ARM estimates them: of the middle of the 256 steps (128 of a square root) that x's
+// mantissa falls into, rounded to 8 bits. No rounding mode of the host's division changes that: a quotient is never that near to a tie.
+// Zeros and infinities go the same way, as they are: vectors of 64 bits have zeros above, matrix inversion fills up with them.
+// Which lanes are usual is asked of integers, as a compare of numbers may raise exceptions.
+template<size_t fsize, bool is_sqrt, typename Fallback>
+void EmitEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Fallback fallback_fn) {
+    using FPT = mcl::unsigned_integer_of_size<fsize>;
+    constexpr size_t mantissa = FP::FPInfo<FPT>::explicit_mantissa_width;
+    constexpr FPT infinity = FP::FPInfo<FPT>::Infinity(false), least = FPT(1) << (fsize - 1);
+    constexpr FPT kept = ~((FPT(1) << (mantissa - 8)) - 1), half = FPT(1) << (mantissa - 9), middle = is_sqrt ? half << 1 : half;
+    // the usual ones: positive normal numbers for a square root, else normal numbers without the two largest exponents (the result would be denormal)
+    constexpr FPT exponents = (FPT(1) << (fsize - 1 - mantissa)) - (is_sqrt ? 2 : 4);
+    constexpr size_t shift = mantissa + (is_sqrt ? 0 : 1);
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool fpcr_controlled = args[1].GetImmediateU1();
+    const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Xmm unusual = xmm0;
+    SharedLabel other = GenSharedLabel(), compute = GenSharedLabel(), end = GenSharedLabel();
+
+    if constexpr (is_sqrt) {
+        ICODE(vpadd)(unusual, operand, GetVectorOf<fsize, FPT(least - (FPT(1) << shift))>(code));
+    } else {
+        ICODE(vpadd)(unusual, operand, operand);  // without the sign
+        ICODE(padd)(unusual, GetVectorOf<fsize, FPT(least - (FPT(1) << shift))>(code));
+    }
+    ICODE(pcmpgt)(unusual, GetVectorOf<fsize, FPT(least + (exponents << shift) - 1)>(code));
+    code.vpand(value, operand, GetVectorOf<fsize, kept>(code));
+    code.por(value, GetVectorOf<fsize, middle>(code));
+    code.ptest(unusual, unusual);
+    code.jnz(*other, code.T_NEAR);
+
+    code.L(*compute);
+    if constexpr (is_sqrt) {
+        FCODE(sqrtp)(value, value);
+    }
+    code.movaps(result, GetVectorOf<fsize, false, 0, 1>(code));
+    FCODE(divp)(result, value);
+    ICODE(padd)(result, GetVectorOf<fsize, half>(code));
+    code.pand(result, GetVectorOf<fsize, kept>(code));
+    code.L(*end);
+
+    ctx.deferred_emits.emplace_back([=, &code, &ctx] {
+        Xbyak::Label call;
+        code.L(*other);
+        ICODE(vpadd)(result, operand, operand);
+        ICODE(pcmpeq)(result, GetVectorOf<fsize, FPT(0)>(code));
+        code.vpblendvb(value, value, operand, result);
+        code.pandn(result, unusual);  // those that are no zeros
+        if constexpr (is_sqrt) {
+            code.movaps(unusual, operand);
+        } else {
+            code.vpand(unusual, operand, GetNonSignMaskVector<fsize>(code));
+        }
+        ICODE(pcmpeq)(unusual, GetVectorOf<fsize, infinity>(code));
+        code.vpblendvb(value, value, operand, unusual);
+        code.ptest(unusual, result);
+        code.jc(*compute, code.T_NEAR);
+
+        code.sub(rsp, 8);
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+        EmitTwoOpFallbackWithoutRegAlloc(code, ctx, result, operand, fallback_fn, fpcr_controlled);
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+        code.add(rsp, 8);
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+// x86Sim: result = number - a * b, of the steps that follow estimates. A zero times an infinity counts as zero there, and a step has just that
+// whenever its number is a zero or an infinity (see EmitEstimate): no place for a call, nor for the exception that the product raises
+// (EmitContext::nan_traps). tmp and xmm0 are lost; only NaNs go to `nan`.
+// fz: denormals are zeros
+template<size_t fsize, unsigned number>
+void EmitStep(BlockOfCode& code, EmitContext& ctx, Xbyak::Xmm result, Xbyak::Xmm a, Xbyak::Xmm b, Xbyak::Xmm tmp, SharedLabel nan, bool fz) {
+    using FPT = mcl::unsigned_integer_of_size<fsize>;
+    constexpr FPT infinity = FP::FPInfo<FPT>::Infinity(false);
+    SharedLabel other = GenSharedLabel(), done = GenSharedLabel();
+
+    code.vpand(tmp, a, GetVectorOf<fsize, infinity>(code));
+    code.vpand(xmm0, b, GetVectorOf<fsize, infinity>(code));
+    ICODE(pcmpeq)(tmp, GetVectorOf<fsize, infinity>(code));
+    ICODE(pcmpeq)(xmm0, GetVectorOf<fsize, infinity>(code));
+    code.por(tmp, xmm0);
+    code.ptest(tmp, tmp);
+    code.jnz(*other, code.T_NEAR);
+    code.movaps(result, GetVectorOf<fsize, false, 0, number>(code));
+    FCODE(vfnmadd231p)(result, a, b);
+    code.L(*done);
+
+    ctx.deferred_emits.emplace_back([=, &code] {
+        code.L(*other);
+        code.vpand(tmp, a, GetNonSignMaskVector<fsize>(code));
+        code.vpand(xmm0, b, GetNonSignMaskVector<fsize>(code));
+        const auto zeros = [&](Xbyak::Xmm x) {
+            code.vpand(result, x, fz ? GetVectorOf<fsize, infinity>(code) : GetNonSignMaskVector<fsize>(code));
+            ICODE(pcmpeq)(result, GetVectorOf<fsize, FPT(0)>(code));
+        };
+        zeros(a);
+        ICODE(pcmpgt)(tmp, GetVectorOf<fsize, infinity>(code));
+        code.ptest(tmp, tmp);
+        code.jnz(*nan, code.T_NEAR);
+        code.vpandn(tmp, result, b);  // 0 where a is
+        zeros(b);
+        ICODE(pcmpgt)(xmm0, GetVectorOf<fsize, infinity>(code));
+        code.ptest(xmm0, xmm0);
+        code.jnz(*nan, code.T_NEAR);
+        code.vpandn(xmm0, result, a);  // 0 where b is
+        code.movaps(result, GetVectorOf<fsize, false, 0, number>(code));
+        FCODE(vfnmadd231p)(result, xmm0, tmp);
+        code.jmp(*done, code.T_NEAR);
+    });
+}
+
 template<size_t fsize>
 static void EmitRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
@@ -2245,11 +2362,18 @@ static void EmitRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
         }
     }
 
-    EmitTwoOpFallback(code, ctx, inst, [](VectorArray<FPT>& result, const VectorArray<FPT>& operand, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const auto fallback_fn = [](VectorArray<FPT>& result, const VectorArray<FPT>& operand, FP::FPCR fpcr, FP::FPSR& fpsr) {
         for (size_t i = 0; i < result.size(); i++) {
             result[i] = FP::FPRecipEstimate<FPT>(operand[i], fpcr, fpsr);
         }
-    });
+    };
+    if constexpr (fsize != 16) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            EmitEstimate<fsize, false>(code, ctx, inst, fallback_fn);
+            return;
+        }
+    }
+    EmitTwoOpFallback(code, ctx, inst, fallback_fn);
 }
 
 void EmitX64::EmitFPVectorRecipEstimate16(EmitContext& ctx, IR::Inst* inst) {
@@ -2304,12 +2428,7 @@ static void EmitRecipStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
             SharedLabel end = GenSharedLabel(), fallback = GenSharedLabel();
 
             MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
-                code.movaps(result, GetVectorOf<fsize, false, 0, 2>(code));
-                FCODE(vfnmadd231p)(result, operand1, operand2);
-
-                FCODE(vcmpunordp)(tmp, result, result);
-                code.vptest(tmp, tmp);
-                code.jnz(*fallback, code.T_NEAR);
+                EmitStep<fsize, 2>(code, ctx, result, operand1, operand2, tmp, fallback, ctx.FPCR(fpcr_controlled).FZ());
                 code.L(*end);
             });
 
@@ -2459,46 +2578,7 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
         }
 
         if (code.HasHostFeature(HostFeature::AVX)) {
-            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-            const bool fpcr_controlled = args[1].GetImmediateU1();
-
-            const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(args[0]);
-            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
-            const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm();
-
-            SharedLabel bad_values = GenSharedLabel(), end = GenSharedLabel();
-
-            code.movaps(value, operand);
-
-            code.movaps(xmm0, GetVectorOf<fsize, (fsize == 32 ? 0xFFFF8000 : 0xFFFF'F000'0000'0000)>(code));
-            code.pand(value, xmm0);
-            code.por(value, GetVectorOf<fsize, (fsize == 32 ? 0x00008000 : 0x0000'1000'0000'0000)>(code));
-
-            // Detect NaNs, negatives, zeros, denormals and infinities
-            FCODE(vcmpnge_uqp)(result, value, GetVectorOf<fsize, (FPT(1) << FP::FPInfo<FPT>::explicit_mantissa_width)>(code));
-            code.vptest(result, result);
-            code.jnz(*bad_values, code.T_NEAR);
-
-            FCODE(sqrtp)(value, value);
-            code.vmovaps(result, GetVectorOf<fsize, FP::FPValue<FPT, false, 0, 1>()>(code));
-            FCODE(divp)(result, value);
-
-            ICODE(padd)(result, GetVectorOf<fsize, (fsize == 32 ? 0x00004000 : 0x0000'0800'0000'0000)>(code));
-            code.pand(result, xmm0);
-
-            code.L(*end);
-
-            ctx.deferred_emits.emplace_back([=, &code, &ctx] {
-                code.L(*bad_values);
-                code.sub(rsp, 8);
-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
-                EmitTwoOpFallbackWithoutRegAlloc(code, ctx, result, operand, fallback_fn, fpcr_controlled);
-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
-                code.add(rsp, 8);
-                code.jmp(*end, code.T_NEAR);
-            });
-
-            ctx.reg_alloc.DefineValue(inst, result);
+            EmitEstimate<fsize, true>(code, ctx, inst, fallback_fn);
             return;
         }
     }
@@ -2560,8 +2640,7 @@ static void EmitRSqrtStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
             SharedLabel end = GenSharedLabel(), fallback = GenSharedLabel();
 
             MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
-                code.vmovaps(result, GetVectorOf<fsize, false, 0, 3>(code));
-                FCODE(vfnmadd231p)(result, operand1, operand2);
+                EmitStep<fsize, 3>(code, ctx, result, operand1, operand2, tmp, fallback, ctx.FPCR(fpcr_controlled).FZ());
 
                 // An explanation for this is given in EmitFPRSqrtStepFused.
                 code.vmovaps(mask, GetVectorOf<fsize, (fsize == 32 ? 0x7f000000 : 0x7fe0000000000000)>(code));
