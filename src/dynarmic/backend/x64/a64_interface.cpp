@@ -130,12 +130,15 @@ struct Jit::SharedCode final {
     std::recursive_mutex& mutex() { return emitter.shared_mutex; }
     // x86Sim: how often each block that is not translated ran in the interpreter, for all threads: 32 KB a process. (It was a hash
     // table of each thread's, which kept every block that ran once.) Sets of four: a new block takes the place of the one that ran
-    // least, so a warm one keeps its count however many cold ones pass. An entry is 24 bits of the location's hash and the count.
+    // least, so a warm one keeps its count however many cold ones pass. At each eighth such change the counts of the set are halved:
+    // blocks that ran twice and never again would hold their places for good, and the blocks of a loop that share the one place left
+    // would push each other out and be interpreted for ever. An entry is 24 bits of the location's hash and the count.
     // No lock: a count lost to another thread, or two blocks with one entry, only move a translation. The idea of one small table
     // is from github.com/YahiaAngelo/vphone-launcher.
     static constexpr u32 kInterpRuns = 0xFF;
     static constexpr size_t kInterpSets = 2048;
     std::array<u32, kInterpSets * 4> interp_counts{};
+    u32 interp_changes = 0;
     u32& InterpCount(u64 location) {
         const u64 hash = location * 0x9E3779B97F4A7C15;
         const u32 tag = static_cast<u32>(hash >> 32) & ~kInterpRuns;
@@ -148,6 +151,13 @@ struct Jit::SharedCode final {
             }
             if ((e & kInterpRuns) < (__atomic_load_n(least, __ATOMIC_RELAXED) & kInterpRuns)) {
                 least = entry;
+            }
+        }
+        if (__atomic_add_fetch(&interp_changes, 1, __ATOMIC_RELAXED) % 8 == 0) {
+            for (u32* entry = set; entry != set + 4; entry++) {
+                if (const u32 e = __atomic_load_n(entry, __ATOMIC_RELAXED); (e & kInterpRuns) != 0) {
+                    __atomic_store_n(entry, (e & ~kInterpRuns) | (e & kInterpRuns) >> 1, __ATOMIC_RELAXED);
+                }
             }
         }
         __atomic_store_n(least, tag, __ATOMIC_RELAXED);
@@ -860,7 +870,9 @@ public:
             insns_run = insns_run + n;
             const IR::LocationDescriptor next = GetCurrentLocation();
             if (r == InterpStop::Unsupported) {
-                __atomic_fetch_or(&shared->InterpCount(next.Value()), kTranslateNow, __ATOMIC_RELAXED);
+                if (!emitter.LookupEntrypoint(next)) {  // (GetBlock drops the count as it translates; no one would drop this one)
+                    __atomic_fetch_or(&shared->InterpCount(next.Value()), kTranslateNow, __ATOMIC_RELAXED);
+                }
                 __atomic_fetch_add(&shared->stats.interp_unsupported, 1, __ATOMIC_RELAXED);
                 break;
             }
