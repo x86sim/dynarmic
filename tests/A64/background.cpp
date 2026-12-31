@@ -92,3 +92,37 @@ TEST_CASE("a background translation is not kept when its code is not what ran", 
     CHECK(b.Run(0x40) == 101);
     CHECK(b.Run(0x20) == 101);
 }
+
+// The counts are kept in one small table. Blocks that ran a few times and never again must not fill it for good.
+TEST_CASE("the blocks of a loop are translated however many blocks ran before", "[a64][background]") {
+    constexpr u64 before = 60000, loop = 12000;
+    HaltAtSvc env;
+    for (u64 f = 0; f < before + loop; f++) {
+        env.code_mem.push_back(0x91000400);  // add x0, x0, #1
+        env.code_mem.push_back(0xd4000001);  // svc #0
+    }
+    A64::UserConfig conf{&env};
+    conf.enable_cycle_counting = false;
+    conf.shared_translations = true;
+    conf.interpret_threshold = 2;
+    const auto shared = A64::Jit::MakeSharedCode(conf);
+    A64::Jit jit{conf, shared};
+    env.jit = &jit;
+    const auto run = [&](u64 first, u64 count) {
+        const u64 interpreted = A64::Jit::GetSharedStats(*shared).interp_blocks;
+        for (u64 f = first; f < first + count; f++) {
+            jit.SetPC(f * 8);
+            jit.Run();
+            jit.ClearHalt(HaltReason::UserDefined1);
+        }
+        return A64::Jit::GetSharedStats(*shared).interp_blocks - interpreted;
+    };
+    for (u64 f = 0; f < before; f++) {
+        run(f, 1);
+        run(f, 1);
+    }
+    for (int i = 0; i < 100; i++) {
+        run(before, loop);
+    }
+    CHECK(run(before, loop) < loop / 100);
+}
