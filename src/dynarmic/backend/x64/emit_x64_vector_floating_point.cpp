@@ -2221,7 +2221,8 @@ void EmitX64::EmitFPVectorPairedAddLower64(EmitContext& ctx, IR::Inst* inst) {
 // x86Sim: 1 / x (FRECPE) and 1 / sqrt(x) (FRSQRTE) as ARM estimates them: of the middle of the 256 steps (128 of a square root) that x's
 // mantissa falls into, rounded to 8 bits. No rounding mode of the host's division changes that: a quotient is never that near to a tie.
 // Zeros and infinities go the same way, as they are: vectors of 64 bits have zeros above, matrix inversion fills up with them.
-// Which lanes are usual is asked of integers, as a compare of numbers may raise exceptions.
+// Which lanes are usual is asked of integers, as a compare of numbers may raise exceptions. The division sets FPSR.IXC, which ARM's estimates
+// do not (as FRSQRTE did here before).
 template<size_t fsize, bool is_sqrt, typename Fallback>
 void EmitEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Fallback fallback_fn) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;

@@ -73,6 +73,8 @@ struct Machine {
     }
 };
 
+int messages = 0;  // of all tests: Catch keeps each, and a wrong constant makes millions
+
 template<typename FPT>
 size_t Wrong(Machine& m, const Lanes<FPT>& a, const Lanes<FPT>& b, u32 fpcr_bits, size_t lanes = 16 / sizeof(FPT)) {
     m.Run<FPT>(a, b, lanes * sizeof(FPT) == 8 ? 40 : sizeof(FPT) == 8 ? 20 : 0);
@@ -84,7 +86,11 @@ size_t Wrong(Machine& m, const Lanes<FPT>& a, const Lanes<FPT>& b, u32 fpcr_bits
                                       FP::FPRecipStepFused<FPT>(a[i], b[i], fpcr, fpsr), FP::FPRSqrtStepFused<FPT>(a[i], b[i], fpcr, fpsr)};
         for (size_t op = 0; op < 4; op++) {
             const FPT got = m.Get<FPT>(2 + op)[i];
-            if (got != (i < lanes ? want[op] : 0) && wrong++ < 4) {
+            if (got == (i < lanes ? want[op] : 0)) {
+                continue;
+            }
+            wrong++;
+            if (messages++ < 8) {
                 UNSCOPED_INFO("operation " << op << " lane " << i << std::hex << " fpcr " << fpcr_bits << ": " << u64(a[i]) << ", " << u64(b[i]) << " gives " << u64(got) << ", not " << u64(want[op]));
             }
         }
