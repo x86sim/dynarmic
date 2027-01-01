@@ -2599,16 +2599,18 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
         std::vector<StaticImage::Block>().swap(static_image.own_blocks);
         std::vector<StaticImage::Link>().swap(static_image.own_links);
         std::vector<FastmemTable::StaticEntry>().swap(static_fm_own);
+        std::vector<u64>().swap(static_cbs_own);
         static_groups = reinterpret_cast<const StaticGroup*>(mb + o_groups);
         std::vector<StaticGroup>().swap(own_groups);
         if (static_image.pages) {
             static_image.pages = reinterpret_cast<const u32*>(mb + o_pages);
             std::vector<u32>().swap(static_image.own_pages);
         }
-        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), fm.size(), std::move(cbs));
+        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), fm.size(), {reinterpret_cast<const u64*>(mb + o_cbs), cbs.size()});
     } else {
         static_fm_own = std::move(fm);
-        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), static_fm_own.data(), static_fm_own.size(), std::move(cbs));
+        static_cbs_own = std::move(cbs);
+        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), static_fm_own.data(), static_fm_own.size(), static_cbs_own);
     }
     malloc_trim(0);
 }
@@ -2649,8 +2651,7 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     static_image.n_links = h.n_links;
     static_image.dead.assign((h.n_blocks + 63) / 64, 0);
     static_image.active = true;
-    std::vector<u64> cbs(h.n_cbs);
-    std::memcpy(cbs.data(), mb + o_cbs, h.n_cbs * 8);
+    const std::span cbs{reinterpret_cast<const u64*>(mb + o_cbs), static_cast<size_t>(h.n_cbs)};
     if (!FastmemUnchecked(conf)) {  // as in LoadPersistentCache
         code.EnableWriting();
         for (const u64 callback : cbs) {
@@ -2658,7 +2659,7 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
         }
         code.DisableWriting();
     }
-    fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), h.n_fm, std::move(cbs));
+    fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), h.n_fm, cbs);
     return true;
 }
 
