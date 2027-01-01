@@ -25,17 +25,12 @@ template<typename Visitor>
 using Matcher = Decoder::Matcher<Visitor, u32>;
 
 /// The matchers, most specific first, and for each fast lookup index the ones that can match it, in that order:
-/// entries[first[i]] to entries[first[i + 1]].
+/// entries[first[i]] to entries[first[i + 1]], as indices into matchers. Every process has this table on its heap, so it is small.
 template<typename Visitor>
 struct DecodeTable {
-    struct Entry {
-        u32 mask;
-        u32 expected;
-        const Matcher<Visitor>* matcher;
-    };
     std::vector<Matcher<Visitor>> matchers;
-    std::array<u32, 0x1001> first{};
-    std::vector<Entry> entries;
+    std::array<u16, 0x1001> first{};
+    std::vector<u16> entries;
 };
 
 namespace detail {
@@ -87,10 +82,11 @@ DecodeTable<V> GetDecodeTable() {
     };
     for_each_index([&table](size_t i, const auto&) { table.first[i + 1]++; });
     std::partial_sum(table.first.begin(), table.first.end(), table.first.begin());
+    ASSERT(std::is_sorted(table.first.begin(), table.first.end()));  // (a sum past 16 bits would not be)
     table.entries.resize(table.first.back());
     auto next = table.first;
     for_each_index([&](size_t i, const auto& matcher) {
-        table.entries[next[i]++] = {matcher.GetMask(), matcher.GetExpected(), &matcher};
+        table.entries[next[i]++] = static_cast<u16>(&matcher - table.matchers.data());
     });
     return table;
 }
@@ -101,9 +97,9 @@ std::optional<std::reference_wrapper<const Matcher<V>>> Decode(u32 instruction) 
 
     const size_t index = detail::ToFastLookupIndex(instruction);
     for (u32 i = table.first[index]; i < table.first[index + 1]; i++) {
-        const auto& entry = table.entries[i];
-        if ((instruction & entry.mask) == entry.expected) {
-            return *entry.matcher;
+        const auto& matcher = table.matchers[table.entries[i]];
+        if (matcher.Matches(instruction)) {
+            return matcher;
         }
     }
     return std::nullopt;
