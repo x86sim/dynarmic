@@ -438,6 +438,7 @@ protected:
         static Table* Alloc(size_t n);
         static void Insert(Table* t, u64 k, CodePtr c);
     } lf_map;
+    bool keeps_lookup_tables = true;  // false: UserConfig::only_translates
     // x86Sim (Speed 15): registered AOT image blocks, in 8-byte slots (32-bit key fingerprint, image block index + 1,
     // bit 31 = killed) instead of lf_map's 16-byte key/code entries: the full key is checked in the image's (shared,
     // file-backed) block table. SpringBoard / Maps / Preferences register 430-620K image blocks (lf_map was 16 MB of

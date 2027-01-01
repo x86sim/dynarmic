@@ -389,6 +389,10 @@ struct UserConfig {
     /// while the process runs (invalidation only unlinks blocks). callbacks must not depend on which Jit runs.
     bool shared_translations = false;
 
+    /// x86Sim: blocks are only translated, for Jit::SavePersistentCache, and never run or invalidated: the tables only that
+    /// needs stay empty (180 MB for 3.2 million blocks).
+    bool only_translates = false;
+
     /// x86Sim: an "svc; ret" thunk block skips PushRSB and ends in FastDispatchHint (not PopRSBHint, which is
     /// ReturnFromRunCode with RSB off), so the ret block runs without leaving Run(). Frontend only.
     bool fuse_svc_ret = false;

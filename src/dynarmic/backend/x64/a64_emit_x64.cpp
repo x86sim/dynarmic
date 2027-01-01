@@ -132,6 +132,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
     ASSERT_MSG(conf.pinned_regs.size() <= A64::PinnedRegisters::kCalleeSaved || (conf.shared_translations && FastmemUnchecked(conf)), "too many pinned registers for this configuration");
     conf.pinned_regs.ForEach([](int guest, int) { ASSERT_MSG(guest != 32, "NZCV: a register that C++ keeps"); }, A64::PinnedRegisters::kCalleeSaved);
+    keeps_lookup_tables = !conf.only_translates;
     GenMemory128Accessors();
     GenPinnedRoutines();
     GenFastmemFallbacks();
@@ -729,11 +730,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     const A64::LocationDescriptor end_location{block.EndLocation()};
 
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
-    block_ranges.AddRange(range, descriptor);
+    AddBlockRange(range, descriptor);
     std::vector<u64> far_pages;
     for (const auto& [lo, hi] : flag_lookahead) {
         if (lo < descriptor.PC() || hi > end_location.PC()) {
-            block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(lo, hi - 1), descriptor);
+            AddBlockRange(boost::icl::discrete_interval<u64>::closed(lo, hi - 1), descriptor);
         }
         if (lo < descriptor.PC() || hi > descriptor.PC() + kCachedBlockReach) {
             for (u64 page = lo >> 12; page <= (hi - 1) >> 12; page++) {
@@ -1224,7 +1225,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     const A64::LocationDescriptor descriptor{location};
     // Cover a small window so IC IVAU near the entry still finds us.
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), descriptor.PC() + 7);
-    block_ranges.AddRange(range, descriptor);
+    AddBlockRange(range, descriptor);
     PerfMapRegister(entrypoint, code.getCurr(), "a64_inline_objc_msgSend");
     auto bd = RegisterBlock(descriptor, entrypoint, size);
     block_descriptors.find(descriptor).value().persistable = 1;
@@ -1338,8 +1339,24 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
                              u64 cache_lo, u64 cache_hi, u64 code_off) {
     const bool chunk = code_off != kWholeSlab;
     const u64 base_off = chunk ? code_off : 0;
-    // Speed 5: snapshot under the shared lock, write the file after it (periodic saves from a live process must
-    // not stall guest threads for the file write nor unlink their code).
+    // Written as it is read: a copy of the code and of every table first took 850 MB for an image of 560. The lock is held
+    // meanwhile; what is written goes to the page cache.
+    const int wfd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    FILE* const f = wfd < 0 ? nullptr : fdopen(wfd, "wb");
+    if (!f) {
+        if (wfd >= 0) {
+            close(wfd);
+            unlink(path.c_str());
+        }
+        return 0;
+    }
+    bool complete = false;
+    SCOPE_EXIT {
+        if (std::fclose(f) != 0 || !complete) {
+            unlink(path.c_str());
+        }
+    };
+    const auto put = [f](const auto& v) { std::fwrite(&v, sizeof v, 1, f); };  // errors: ferror, once at the end
     std::unique_lock lock{shared_mutex};
     const u8* begin = static_cast<const u8*>(code.GetCodeBegin());
     const u8* end = code.MainCodeEnd();  // x86Sim: blocks in the overflow region are not saved
@@ -1359,89 +1376,57 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // sites. HostCall blocks stay out of the descriptor list (absolute CallFunction embeds) but
     // their bytes remain in the slab — scrub those gaps to int3 below so a stray rel32 cannot
     // execute stale absolute Imm64s (warm MAPERR root cause).
-    std::vector<PersistEntry> entries;
-    entries.reserve(block_descriptors.size());
-    std::vector<bool> in_persisted(code_size - base_off, false);
-    // Speed 7: registered static blocks live only in lf_map + the live bitset
-    std::vector<std::pair<IR::LocationDescriptor, BlockDescriptor>> all_blocks(block_descriptors.begin(), block_descriptors.end());
-    std::unordered_set<u32> run_into;  // where the blocks taken so far run into another one, which comes later: a higher guest PC
-    for (size_t i = 0; static_image.active && i < static_image.n_blocks; i++) {
-        const auto& b = static_image.blocks[i];
-        if ((static_image.Live(i) && !static_image.Dead(i)) || run_into.erase(b.off)) {
-            if (RunsIntoNext(b)) {
-                run_into.insert(b.off + b.size);
-            }
-            all_blocks.push_back({IR::LocationDescriptor{b.desc}, BlockDescriptor{static_image.code_begin + b.off, b.size, 1}});
-        }
+    PersistHeader hdr{};
+    put(hdr);  // its place; what it says is known at the end
+    if (chunk) {
+        put(base_off);
     }
-    for (const auto& [loc, bd] : all_blocks) {
-        if (!bd.persistable) {
-            continue;
+    // f(descriptor, offset, size) of every block that goes into the file
+    const auto for_each_block = [&](auto&& f) {
+        const auto one = [&](u64 loc, const u8* ep, u64 size) {
+            const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{loc}}.PC();
+            if (pc >= cache_lo && pc < cache_hi && ep >= begin + base_off && ep < end) {
+                f(loc, static_cast<u64>(ep - begin), size);
+            }
+        };
+        for (const auto& [loc, bd] : block_descriptors) {
+            if (bd.persistable) {
+                one(loc.Value(), static_cast<const u8*>(bd.entrypoint), bd.size);
+            }
         }
-        const PersistEntry e{loc.Value(), bd.entrypoint, bd.size};
-        const A64::LocationDescriptor desc{IR::LocationDescriptor{e.location_descriptor}};
-        const u64 pc = desc.PC();
-        if (pc < cache_lo || pc >= cache_hi) {
-            continue;
+        // Speed 7: registered static blocks live only in lf_map + the live bitset
+        std::unordered_set<u32> run_into;  // where the blocks taken so far run into another one, which comes later: a higher guest PC
+        for (size_t i = 0; static_image.active && i < static_image.n_blocks; i++) {
+            const auto& b = static_image.blocks[i];
+            if ((static_image.Live(i) && !static_image.Dead(i)) || run_into.erase(b.off)) {
+                if (RunsIntoNext(b)) {
+                    run_into.insert(b.off + b.size);
+                }
+                one(b.desc, static_image.code_begin + b.off, b.size);
+            }
         }
-        const u8* ep = static_cast<const u8*>(e.entrypoint);
-        if (ep < begin || ep >= end) {
-            continue;
-        }
-        const u64 eoff = reinterpret_cast<u64>(ep) - begin_u;
-        if (eoff >= code_size || eoff < base_off) {
-            continue;
-        }
-        const u64 eend = std::min(eoff + static_cast<u64>(e.size), code_size);
-        for (u64 i = eoff; i < eend; i++) {
+    };
+    std::vector<bool> in_persisted(code_size - base_off, false);
+    for_each_block([&](u64 loc, u64 off, u64 size) {
+        for (u64 i = off; i < std::min(off + size, code_size); i++) {
             in_persisted[i - base_off] = true;
         }
-        entries.push_back(e);
-    }
-    if (entries.empty()) {
+        put(loc);
+        put(off);
+        put(size);
+        hdr.n_blocks++;
+    });
+    if (hdr.n_blocks == 0) {
         return 0;
     }
-    // ... and what they have in the pages for rarely run code
-    std::vector<std::pair<u64, u64>> cold;  // offset, size
-    std::vector<LinkPersist> links;
-    for (const auto& e : entries) {
-        if (const auto it = flag_pages.find(e.location_descriptor); it != flag_pages.end()) {
-            for (const u64 page : it->second) {
-                links.push_back({page | 1, static_cast<u32>(reinterpret_cast<u64>(e.entrypoint) - begin_u), PatchInformation::FLAGS_PAGE});
-            }
-        }
-    }
-    const auto add_link = [&](u64 target, PatchInformation::Kind kind, CodePtr site, s32 stub) {
-        const u64 sa = reinterpret_cast<u64>(site);
-        if (sa < begin_u + base_off || sa + 4 > end_u || !in_persisted[sa - begin_u - base_off]) {
-            return;
-        }
-        ASSERT((kind == PatchInformation::REL32 || kind == PatchInformation::JOINED) && stub >= -(1 << 23) && stub < 1 << 23);
-        links.push_back({target, static_cast<u32>(sa - begin_u), static_cast<u32>(kind) | static_cast<u32>(stub) << 8});
-        const auto [lo, hi] = ColdCode(static_cast<const u8*>(site) + stub);
-        cold.emplace_back(reinterpret_cast<u64>(lo) - begin_u, static_cast<u64>(hi - lo));
-    };
-    patch_information.ForEach(add_link);
-    for (size_t i = 0; static_image.active && i < static_image.n_links; i++) {  // Speed 7: those of the static image too
-        const auto& l = static_image.links[i];
-        if (l.Kind() == PatchInformation::FLAGS_PAGE) {
-            if (l.site_off >= base_off && l.site_off < code_size && in_persisted[l.site_off - base_off]) {
-                links.push_back({l.target, l.site_off, l.kind_stub});
-            }
-            continue;
-        }
-        add_link(l.target, l.Kind(), static_image.code_begin + l.site_off, l.Stub());
-    }
-
-    // Drop reloc entries whose Imm64 sits outside the saved slab (prelude / truncated).
-    std::vector<RelocEntry> relocs;
-    relocs.reserve(reloc_entries.size());
+    // Reloc entries, without those whose Imm64 sits outside the saved slab (prelude / truncated).
     for (const auto& r : reloc_entries) {
         if (static_cast<u64>(r.offset) + 8 <= code_size && r.offset >= base_off) {
-            relocs.push_back(r);
+            put(r.offset);
+            put(static_cast<u32>(r.kind));
+            hdr.n_relocs++;
         }
     }
-
     // Fastmem fault sites that sit inside a persisted block. Rebind callbacks by fallback-table
     // key on load (not absolute prelude addr). Sites in HostCall gaps are dropped with the scrub.
     const auto key_of = [&](u64 function) -> std::optional<FastmemPersist> {
@@ -1458,8 +1443,6 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         }
         return std::nullopt;
     };
-    std::vector<FastmemPersist> fm_entries;
-    fm_entries.reserve(fastmem_patch_info.size());
     const auto save_fm = [&](u64 fault_rip, const FastmemPatchInfo& info) {
         if (fault_rip < begin_u || fault_rip >= end_u) {
             return;
@@ -1479,49 +1462,103 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         e.ordered |= info.callback & kInLoop ? 2 : 0;
         e.fault_off = static_cast<s64>(fault_off);
         e.resume_off = static_cast<s64>(info.resume_rip - begin_u);
-        fm_entries.push_back(e);
+        put(e);
+        hdr.n_fastmem++;
     };
     fastmem_patch_info.ForEach(save_fm);
     fastmem_patch_info.ForEachStatic(save_fm);  // Speed 7: sites of the static image (in persisted = registered blocks)
-    // Scrub HostCall / unlisted gaps so a mid-block rel32 into them cannot run ASLR-stale code.
-    // Deferred abort stubs live inside block.size (Emit runs deferred_emits before sizing).
-    std::vector<u8> slab(code_size - base_off, 0xCC);
-    for (const auto& e : entries) {
-        const u64 off = static_cast<u64>(static_cast<const u8*>(e.entrypoint) - begin);
-        const u64 sz = std::min(static_cast<u64>(e.size), code_size - off);
-        std::memcpy(slab.data() + (off - base_off), begin + off, static_cast<size_t>(sz));
-    }
-    for (const auto& [off, sz] : cold) {
-        std::memcpy(slab.data() + (off - base_off), begin + off, static_cast<size_t>(sz));
-    }
-    // Every link goes to the file unlinked: its target may be a HostCall block, which is not in the file.
-    for (const auto& l : links) {
-        if ((l.kind_stub & 0xFF) != PatchInformation::REL32) {
-            continue;
+    // f(link) for the blocks' links, to other blocks and to the pages they looked at
+    const auto for_each_link = [&](auto&& f) {
+        for_each_block([&](u64 loc, u64 off, u64) {
+            if (const auto it = flag_pages.find(loc); it != flag_pages.end()) {
+                for (const u64 page : it->second) {
+                    f(LinkPersist{page | 1, static_cast<u32>(off), PatchInformation::FLAGS_PAGE});
+                }
+            }
+        });
+        const auto one = [&](u64 target, PatchInformation::Kind kind, CodePtr site, s32 stub) {
+            const u64 sa = reinterpret_cast<u64>(site);
+            if (sa < begin_u + base_off || sa + 4 > end_u || !in_persisted[sa - begin_u - base_off]) {
+                return;
+            }
+            ASSERT((kind == PatchInformation::REL32 || kind == PatchInformation::JOINED) && stub >= -(1 << 23) && stub < 1 << 23);
+            f(LinkPersist{target, static_cast<u32>(sa - begin_u), static_cast<u32>(kind) | static_cast<u32>(stub) << 8});
+        };
+        patch_information.ForEach(one);
+        for (size_t i = 0; static_image.active && i < static_image.n_links; i++) {  // Speed 7: those of the static image too
+            const auto& l = static_image.links[i];
+            if (l.Kind() == PatchInformation::FLAGS_PAGE) {
+                if (l.site_off >= base_off && l.site_off < code_size && in_persisted[l.site_off - base_off]) {
+                    f(LinkPersist{l.target, l.site_off, l.kind_stub});
+                }
+                continue;
+            }
+            one(l.target, l.Kind(), static_image.code_begin + l.site_off, l.Stub());
         }
-        const s32 to_stub = (static_cast<s32>(l.kind_stub) >> 8) - 4;
-        u8* const site = slab.data() + (l.site_off - base_off);
+    };
+    for_each_link([&](const LinkPersist& l) {
+        put(l);
+        hdr.n_links++;
+    });
+
+    // The code: the blocks' bytes and, per link, what they have in the pages for rarely run code. The rest (HostCall blocks,
+    // unlisted gaps) is int3, so a mid-block rel32 into it cannot run ASLR-stale code. Deferred abort stubs live inside
+    // block.size (Emit runs deferred_emits before sizing). The space is taken first: a full disk is an error here, no fault.
+    std::fflush(f);
+    const u64 slab_off = static_cast<u64>(std::ftell(f));
+    const u64 slab_size = code_size - base_off;
+    const u64 map_off = slab_off & ~u64{4095};
+    const size_t map_len = slab_off - map_off + slab_size;
+    if (std::ferror(f) || posix_fallocate(wfd, static_cast<off_t>(slab_off), static_cast<off_t>(slab_size)) != 0) {
+        return 0;
+    }
+    void* const map = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, wfd, static_cast<off_t>(map_off));
+    if (map == MAP_FAILED) {
+        return 0;
+    }
+    u8* const slab = static_cast<u8*>(map) + (slab_off - map_off);
+    for (u64 i = 0, j; i < slab_size; i = j) {
+        const bool kept = in_persisted[i];
+        for (j = i + 1; j < slab_size && in_persisted[j] == kept;) {
+            j++;
+        }
+        if (kept) {
+            std::memcpy(slab + i, begin + base_off + i, j - i);
+        } else {
+            std::memset(slab + i, 0xCC, j - i);
+        }
+    }
+    for_each_link([&](const LinkPersist& l) {
+        const auto kind = static_cast<PatchInformation::Kind>(l.kind_stub & 0xFF);
+        if (kind == PatchInformation::FLAGS_PAGE) {
+            return;
+        }
+        const s32 stub = static_cast<s32>(l.kind_stub) >> 8;
+        const auto [lo, hi] = ColdCode(begin + l.site_off + stub);
+        std::memcpy(slab + (static_cast<const u8*>(lo) - begin - base_off), lo, static_cast<size_t>(static_cast<const u8*>(hi) - static_cast<const u8*>(lo)));
+        if (kind != PatchInformation::REL32) {
+            return;
+        }
+        // Every link goes to the file unlinked: its target may be a HostCall block, which is not in the file.
+        const s32 to_stub = stub - 4;
+        u8* const site = slab + (l.site_off - base_off);
         if (site[-1] == kNop5[0]) {
             site[-1] = 0xE9;
         }
         std::memcpy(site, &to_stub, 4);
-    }
+    });
+    munmap(map, map_len);
     std::vector<u8> pool(static_cast<size_t>(code.GetConstantPoolUsedBytes()));
     if (!pool.empty() && pool.size() <= code.GetConstantPoolTotalBytes()) {
         std::memcpy(pool.data(), code.GetConstantPoolData(), pool.size());
     }
 
     // header bases (live addresses) are taken under the lock too
-    PersistHeader hdr{};
-    hdr.n_links = links.size();
     std::memcpy(hdr.magic, chunk ? kChunkMagic : kPersistMagic, 8);
     std::memcpy(hdr.uuid, cache_uuid, 16);
     hdr.build_id = build_id;
     hdr.code_size = code_size;
-    hdr.n_blocks = entries.size();
     hdr.prelude_size = begin_u - alloc_u;
-    hdr.n_relocs = relocs.size();
-    hdr.n_fastmem = fm_entries.size();
     hdr.old_bases[static_cast<size_t>(RelocKind::CodeBegin)] = begin_u;
     hdr.old_bases[static_cast<size_t>(RelocKind::ReturnFromRun)] =
         reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress());
@@ -1541,81 +1578,19 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // A warm process only populates pool slots touched by GenRunCode; Emit slots stay zero and
     // movi-derived stores (e.g. dyld hash-table mask=1) write 0 → classic warm MAPERR.
     hdr.const_pool_used = pool.size();
-    lock.unlock();
-
-    FILE* f = nullptr;
-    {
-        const int wfd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (wfd < 0) {
-            return 0;
-        }
-        f = fdopen(wfd, "wb");
-        if (!f) {
-            close(wfd);
-            unlink(path.c_str());
-            return 0;
-        }
+    std::fseek(f, static_cast<long>(slab_off + slab_size), SEEK_SET);
+    std::fwrite(pool.data(), 1, pool.size(), f);
+    std::fseek(f, 0, SEEK_SET);
+    put(hdr);
+    complete = std::fflush(f) == 0 && !std::ferror(f);
+    if (complete && std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
+        std::fprintf(stderr, "a64jitcache: save blocks=%llu fm=%llu relocs=%llu scrubbed_gap=%zu/%llu const_pool=%zu\n",
+                     static_cast<unsigned long long>(hdr.n_blocks), static_cast<unsigned long long>(hdr.n_fastmem),
+                     static_cast<unsigned long long>(hdr.n_relocs),
+                     static_cast<size_t>(std::count(in_persisted.begin(), in_persisted.end(), false)),
+                     static_cast<unsigned long long>(code_size), pool.size());
     }
-    auto fail_close = [&]() -> size_t {
-        std::fclose(f);
-        unlink(path.c_str());
-        return 0;
-    };
-    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || (chunk && std::fwrite(&base_off, 8, 1, f) != 1)) {
-        return fail_close();
-    }
-    for (const auto& e : entries) {
-        const u64 off = static_cast<u64>(static_cast<const u8*>(e.entrypoint) - begin);
-        const u64 sz = e.size;
-        const u64 desc = e.location_descriptor;
-        if (std::fwrite(&desc, 8, 1, f) != 1 || std::fwrite(&off, 8, 1, f) != 1 || std::fwrite(&sz, 8, 1, f) != 1) {
-            return fail_close();
-        }
-    }
-    for (const auto& r : relocs) {
-        const u32 off = r.offset;
-        const u8 kind = static_cast<u8>(r.kind);
-        if (std::fwrite(&off, 4, 1, f) != 1 || std::fwrite(&kind, 1, 1, f) != 1 ||
-            std::fwrite("\0\0\0", 1, 3, f) != 3) {
-            return fail_close();
-        }
-    }
-    for (const auto& fm : fm_entries) {
-        if (std::fwrite(&fm, sizeof fm, 1, f) != 1) {
-            return fail_close();
-        }
-    }
-    if (!links.empty() && std::fwrite(links.data(), sizeof(LinkPersist), links.size(), f) != links.size()) {
-        return fail_close();
-    }
-    if (std::fwrite(slab.data(), 1, slab.size(), f) != slab.size()) {
-        return fail_close();
-    }
-    if (hdr.const_pool_used) {
-        if (std::fwrite(pool.data(), 1, pool.size(), f) != pool.size()) {
-            return fail_close();
-        }
-    }
-    const bool flushed = std::fflush(f) == 0;
-    const bool closed = std::fclose(f) == 0;
-    if (!flushed || !closed) {
-        unlink(path.c_str());
-        return 0;
-    }
-    if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
-        size_t gap = 0;
-        for (bool p : in_persisted) {
-            if (!p) gap++;
-        }
-        std::fprintf(stderr,
-                     "a64jitcache: save blocks=%zu fm=%zu relocs=%zu scrubbed_gap=%zu/%llu const_pool=%llu\n",
-                     entries.size(), fm_entries.size(), relocs.size(), gap,
-                     static_cast<unsigned long long>(code_size),
-                     static_cast<unsigned long long>(hdr.const_pool_used));
-    }
-    return static_cast<size_t>(sizeof(PersistHeader) + entries.size() * 24 + relocs.size() * 8 +
-                               fm_entries.size() * sizeof(FastmemPersist) + links.size() * sizeof(LinkPersist) + slab.size() +
-                               hdr.const_pool_used);
+    return complete ? static_cast<size_t>(slab_off + slab_size + pool.size()) : 0;
 }
 
 std::vector<u64> A64EmitX64::ReadPersistentDescriptors(const std::string& path, const u8 cache_uuid[16], u64 build_id) {

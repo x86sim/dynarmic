@@ -757,7 +757,9 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
 
     BlockDescriptor block_desc{entrypoint, static_cast<u32>(size)};
     block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
-    lf_map.Set(descriptor.Value(), entrypoint);
+    if (keeps_lookup_tables) {
+        lf_map.Set(descriptor.Value(), entrypoint);
+    }
     return block_desc;
 }
 
