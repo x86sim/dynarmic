@@ -30,6 +30,9 @@ public:
     /// Returns a pointer to an `object_size`-bytes block of memory.
     void* Alloc();
 
+    /// x86Sim: frees the slabs kept for the next pools (any thread, at any time)
+    static void DropKept();
+
 private:
     // Allocates a completely new memory slab.
     // Used when an entirely new slab is needed

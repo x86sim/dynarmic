@@ -32,6 +32,7 @@
 #include "dynarmic/backend/x64/devirtualize.h"
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
+#include "dynarmic/common/memory_pool.h"
 #include "dynarmic/common/atomic.h"
 #include "dynarmic/common/x64_disassemble.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
@@ -374,6 +375,10 @@ std::size_t Jit::DropLiveTranslations(SharedCode& shared) {
 void Jit::DropFastDispatch(SharedCode& shared) {
     std::unique_lock lock{shared.mutex()};
     shared.emitter.ClearFastDispatchTable();
+}
+
+void Jit::DropScratch() {
+    Common::Pool::DropKept();
 }
 
 std::shared_ptr<Jit::SharedCode> Jit::MakeSharedCode(UserConfig conf) {
