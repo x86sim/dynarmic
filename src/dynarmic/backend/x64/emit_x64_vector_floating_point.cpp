@@ -33,6 +33,7 @@
 #include "dynarmic/common/fp/fpsr.h"
 #include "dynarmic/common/fp/info.h"
 #include "dynarmic/common/fp/op.h"
+#include "dynarmic/common/fp/process_exception.h"
 #include "dynarmic/common/fp/process_nan.h"
 #include "dynarmic/common/fp/unpacked.h"
 #include "dynarmic/common/fp/util.h"
@@ -772,6 +773,22 @@ u16 HalfMinMax(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
     }
     return FP::FPRound<u16>(first ? value1 : value2, fpcr, fpsr);
 }
+// FPCompareGT / FPCompareGE: a NaN raises IOC, a quiet one too, and FZ16 flushes inputs (FPUnpack)
+template<bool or_equal>
+bool HalfGreater(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const FP::FPType type1 = std::get<FP::FPType>(FP::FPUnpack<u16>(a, fpcr, fpsr));
+    const FP::FPType type2 = std::get<FP::FPType>(FP::FPUnpack<u16>(b, fpcr, fpsr));
+    const auto is_nan = [](FP::FPType type) { return type == FP::FPType::QNaN || type == FP::FPType::SNaN; };
+    if (is_nan(type1) || is_nan(type2)) {
+        FP::FPProcessException(FP::FPExc::InvalidOp, fpcr, fpsr);
+        return false;
+    }
+    const auto order = [](FP::FPType type, u16 x) {
+        const int magnitude = type == FP::FPType::Zero ? 0 : x & 0x7fff;
+        return (x & 0x8000) != 0 ? -magnitude : magnitude;
+    };
+    return or_equal ? order(type1, a) >= order(type2, b) : order(type1, a) > order(type2, b);
+}
 // FixedToFP: zero is +0, anything else x / 2^fbits rounded once
 template<bool unsigned_>
 u16 HalfFromFixed(u16 x, size_t fbits, FP::FPCR fpcr, FP::RoundingMode rounding, FP::FPSR& fpsr) {
@@ -926,6 +943,36 @@ void EmitFPVectorHalfMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst)
     DeferHalfSlowPath(code, ctx, slow, end, result, [=, &code, &ctx] {
         EmitThreeOpFallbackWithoutRegAlloc(code, ctx, result, a, b, fallback, true);
     });
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+// FCMGT / FCMGE and the forms made from them: exact on the binary32 values, and vcmpps raises IE for a quiet NaN too
+template<bool or_equal>
+void EmitFPVectorHalfGreater(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    if (!HalfInline(code, ctx, inst->GetArg(2).GetU1(), false)) {
+        EmitThreeOpFallback(code, ctx, inst, [](VectorArray<u16>& result, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+            for (size_t i = 0; i < result.size(); i++) {
+                result[i] = HalfGreater<or_equal>(a[i], b[i], fpcr, fpsr) ? 0xFFFF : 0;
+            }
+        });
+        return;
+    }
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Ymm f = ScratchYmm(ctx);
+    const Xbyak::Ymm t = ScratchYmm(ctx);
+
+    code.vcvtph2ps(f, a);
+    code.vcvtph2ps(t, b);
+    code.vcmpps(f, f, t, or_equal ? 0x0d : 0x0e);  // GE_OS / GT_OS
+    code.vextracti128(Xbyak::Xmm(t.getIdx()), f, 1);
+    code.vpackssdw(result, Xbyak::Xmm(f.getIdx()), Xbyak::Xmm(t.getIdx()));
+    code.vzeroupper();
+
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
@@ -2994,6 +3041,14 @@ void EmitX64::EmitFPVectorMax16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitFPVectorMin16(EmitContext& ctx, IR::Inst* inst) {
     EmitFPVectorHalfMinMax<false>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorGreater16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorHalfGreater<false>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorGreaterEqual16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorHalfGreater<true>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPVectorFromSignedFixed16(EmitContext& ctx, IR::Inst* inst) {
