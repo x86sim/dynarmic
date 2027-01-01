@@ -6,8 +6,7 @@
 #include "dynarmic/ir/opcodes.h"
 
 #include <array>
-#include <vector>
-
+#include <mcl/assert.hpp>
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/ir/type.h"
@@ -17,12 +16,6 @@ namespace Dynarmic::IR {
 // Opcode information
 
 namespace OpcodeInfo {
-
-struct Meta {
-    const char* name;
-    Type type;
-    std::vector<Type> arg_types;
-};
 
 constexpr Type Void = Type::Void;
 constexpr Type A32Reg = Type::A32Reg;
@@ -42,10 +35,13 @@ constexpr Type Cond = Type::Cond;
 constexpr Type Table = Type::Table;
 constexpr Type AccType = Type::AccType;
 
-static const std::array opcode_info{
-#define OPCODE(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A32OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A64OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+// x86Sim: constants, which all processes share. As a table with a name pointer and a vector per opcode it was made anew
+// in every process, 54 KB each.
+constexpr size_t max_args = 4;
+constexpr std::array arg_types_of{
+#define OPCODE(name, type, ...) std::array<Type, max_args>{__VA_ARGS__},
+#define A32OPC(name, type, ...) std::array<Type, max_args>{__VA_ARGS__},
+#define A64OPC(name, type, ...) std::array<Type, max_args>{__VA_ARGS__},
 #include "./opcodes.inc"
 #undef OPCODE
 #undef A32OPC
@@ -71,11 +67,28 @@ Type GetTypeOf(Opcode op) {
 static_assert(detail::num_args_of.size() == OpcodeCount);
 
 Type GetArgTypeOf(Opcode op, size_t arg_index) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.at(arg_index);
+    ASSERT(arg_index < GetNumArgsOf(op));
+    return OpcodeInfo::arg_types_of.at(static_cast<size_t>(op))[arg_index];
 }
 
 std::string GetNameOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).name;
+    switch (op) {
+#define OPCODE(name, type, ...) \
+    case Opcode::name:          \
+        return #name;
+#define A32OPC(name, type, ...) \
+    case Opcode::A32##name:     \
+        return #name;
+#define A64OPC(name, type, ...) \
+    case Opcode::A64##name:     \
+        return #name;
+#include "./opcodes.inc"
+#undef OPCODE
+#undef A32OPC
+#undef A64OPC
+    default:
+        UNREACHABLE();
+    }
 }
 
 }  // namespace Dynarmic::IR
