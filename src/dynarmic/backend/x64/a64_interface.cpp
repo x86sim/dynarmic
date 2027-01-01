@@ -372,6 +372,11 @@ std::size_t Jit::DropLiveTranslations(SharedCode& shared) {
     return bytes;
 }
 
+std::size_t Jit::MakeImageFallbacks(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.MakeImageFallbacks();
+}
+
 void Jit::DropFastDispatch(SharedCode& shared) {
     std::unique_lock lock{shared.mutex()};
     shared.emitter.ClearFastDispatchTable();

@@ -75,6 +75,9 @@ public:
     /// (code pages, records, the fast dispatch table). No thread may be running translated code: the caller holds them
     /// out of Run. Returns the code bytes released.
     static std::size_t DropLiveTranslations(SharedCode& shared);
+    /// x86sim-retail: makes the fallbacks that the loaded image's accesses go to, which otherwise each process makes at its
+    /// first use: for a process that others are forked from, which then share them. Returns how many it made.
+    static std::size_t MakeImageFallbacks(SharedCode& shared);
     /// x86Sim: gives back the memory of the fast dispatch table alone, a cache of block lookups: an idle process's pages of
     /// it. What runs next fills it again. Guest threads may be running.
     static void DropFastDispatch(SharedCode& shared);

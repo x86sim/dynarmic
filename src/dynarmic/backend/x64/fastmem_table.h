@@ -58,6 +58,7 @@ public:
         static_n = n;
         static_callbacks = std::move(cbs);
     }
+    const std::vector<u64>& StaticCallbacks() const { return static_callbacks; }
     template<typename F>
     void ForEachStatic(F&& f) const {
         for (size_t i = 0; i < static_n; i++) {

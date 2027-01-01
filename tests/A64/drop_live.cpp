@@ -54,3 +54,40 @@ TEST_CASE("dropped live translations are translated again on the next run", "[a6
     CHECK(run(other) == 5 + n + 6);
     CHECK(run(jit) == 5 + n + 6);
 }
+
+// A drop also replaces the table of entry points with a small one once it grew (at 1536 blocks), and empties it where it
+// is otherwise: after either, every block must be found and translated again, by both threads' Jits.
+TEST_CASE("dropping thousands of blocks, then a few", "[a64][drop-live]") {
+    A64TestEnv env;
+    A64::UserConfig conf{&env};
+    conf.shared_translations = true;
+    auto shared = A64::Jit::MakeSharedCode(conf);
+    A64::Jit jit{conf, shared}, other{conf, shared};
+
+    // `n` blocks: add x0, x0, #step; cbnz x1, the next one
+    auto run = [&](A64::Jit& j, std::size_t n, u32 step) {
+        env.code_mem.clear();
+        for (std::size_t i = 0; i < n; ++i) {
+            env.code_mem.push_back(0x91000000 | step << 10);
+            env.code_mem.push_back(0xb5000021);
+        }
+        env.code_mem.push_back(0x14000000);  // b .
+        j.SetRegister(0, 0);
+        j.SetRegister(1, 1);
+        j.SetPC(0);
+        for (std::size_t i = 0; i <= n && j.GetPC() != 8 * n; ++i) {  // it may return at each new block
+            env.ticks_left = 2 * n + 10;
+            j.Run();
+        }
+        return j.GetRegister(0);
+    };
+    u32 step = 1;
+    for (const std::size_t n : {5000, 20, 20, 5000, 3000}) {
+        REQUIRE(run(jit, n, step) == n * step);
+        REQUIRE(run(other, n, step) == n * step);
+        REQUIRE(A64::Jit::GetDynamicDescriptors(*shared, 0, ~u64(0)).size() >= n);
+        A64::Jit::DropLiveTranslations(*shared);
+        REQUIRE(A64::Jit::GetDynamicDescriptors(*shared, 0, ~u64(0)).empty());
+        ++step;
+    }
+}

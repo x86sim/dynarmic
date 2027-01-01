@@ -1315,15 +1315,17 @@ std::vector<u64> A64EmitX64::DynamicDescriptors(u64 lo, u64 hi) {
 
 std::vector<u64> A64EmitX64::UsedImageDescriptors(u64 lo, u64 hi) {
     std::unique_lock lock{shared_mutex};
+    std::vector<u32> used;
+    if (static_image.active) {
+        sl_map.ForEach([&](u32 i) { used.push_back(i); });
+    }
+    std::sort(used.begin(), used.end());
     std::vector<u64> v;
-    for (size_t w = 0; static_image.active && w < static_image.live.size(); w++) {
-        for (u64 bits = static_image.live[w]; bits; bits &= bits - 1) {
-            const size_t i = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
-            if (i >= static_image.n_blocks || static_image.Dead(i)) continue;
-            const u64 d = static_image.blocks[i].desc;
-            const u64 pc = StaticImage::Pc(d);
-            if (pc >= lo && pc < hi && !A64::LocationDescriptor{IR::LocationDescriptor{d}}.LoopHead()) v.push_back(d);
-        }
+    for (const u32 i : used) {
+        if (static_image.Dead(i)) continue;
+        const u64 d = static_image.blocks[i].desc;
+        const u64 pc = StaticImage::Pc(d);
+        if (pc >= lo && pc < hi && !A64::LocationDescriptor{IR::LocationDescriptor{d}}.LoopHead()) v.push_back(d);
     }
     return v;
 }
@@ -1394,11 +1396,15 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
                 one(loc.Value(), static_cast<const u8*>(bd.entrypoint), bd.size);
             }
         }
-        // Speed 7: registered static blocks live only in lf_map + the live bitset
+        // Speed 7: registered static blocks are only in sl_map
+        std::vector<bool> used(static_image.active ? static_image.n_blocks : 0);
+        if (static_image.active) {
+            sl_map.ForEach([&](u32 i) { used[i] = true; });
+        }
         std::unordered_set<u32> run_into;  // where the blocks taken so far run into another one, which comes later: a higher guest PC
         for (size_t i = 0; static_image.active && i < static_image.n_blocks; i++) {
             const auto& b = static_image.blocks[i];
-            if ((static_image.Live(i) && !static_image.Dead(i)) || run_into.erase(b.off)) {
+            if ((used[i] && !static_image.Dead(i)) || run_into.erase(b.off)) {
                 if (RunsIntoNext(b)) {
                     run_into.insert(b.off + b.size);
                 }
@@ -2504,7 +2510,6 @@ struct IndexHeader {
 // .map); every process maps the file shared and drops its private arrays when the contents match.
 void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete) {
     static_image.dead.assign((static_image.n_blocks + 63) / 64, 0);
-    static_image.live.assign((static_image.n_blocks + 63) / 64, 0);
     static_image.active = true;
     const u8* begin = static_image.code_begin;
     own_groups = BuildStaticGroups();
@@ -2643,7 +2648,6 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     static_image.links = reinterpret_cast<const StaticImage::Link*>(mb + o_links);
     static_image.n_links = h.n_links;
     static_image.dead.assign((h.n_blocks + 63) / 64, 0);
-    static_image.live.assign((h.n_blocks + 63) / 64, 0);
     static_image.active = true;
     std::vector<u64> cbs(h.n_cbs);
     std::memcpy(cbs.data(), mb + o_cbs, h.n_cbs * 8);
@@ -2716,6 +2720,17 @@ void A64EmitX64::ClearCache() {
     final_jump.reset();
 }
 
+size_t A64EmitX64::MakeImageFallbacks() {
+    std::unique_lock lock{shared_mutex};
+    const size_t before = fallbacks_made.count();
+    code.EnableWriting();
+    for (const u64 callback : fastmem_patch_info.StaticCallbacks()) {
+        MakeFallback(callback & ~kInLoop);
+    }
+    code.DisableWriting();
+    return fallbacks_made.count() - before;
+}
+
 size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
     std::unique_lock lock{shared_mutex};
     if (block_descriptors.empty()) {
@@ -2723,8 +2738,8 @@ size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
     }
     const u8* lo = nullptr;
     const u8* hi = nullptr;
+    lf_map.Release();
     for (const auto& [desc, bd] : block_descriptors) {
-        lf_map.Set(desc.Value(), nullptr);
         const u8* e = static_cast<const u8*>(bd.entrypoint);
         if (!lo || e < lo) {
             lo = e;

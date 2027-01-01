@@ -147,6 +147,7 @@ public:
     /// dispatch table. The caller holds the shared lock and knows no thread runs translated code. Returns code bytes
     /// released.
     size_t DropLiveTranslations(const std::vector<CodePtr>& pinned);
+    size_t MakeImageFallbacks();
     /// x86Sim: gives back the fast dispatch table's memory (callers hold the shared lock; threads may be running).
     void ClearFastDispatchTable();
 
