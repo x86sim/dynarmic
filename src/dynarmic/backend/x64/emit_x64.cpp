@@ -200,6 +200,15 @@ void EmitX64::StaticSlotMap::Set(u64 k, u32 idx, const u64* descs, size_t stride
     }
 }
 
+bool EmitX64::StaticSlotMap::Has(u64 k, u32 idx) const {
+    const Table* t = table.load(std::memory_order_acquire);
+    const u64 v = Fp(k) | (idx + 1);
+    for (size_t i = Hash(k) & t->mask;; i = (i + 1) & t->mask) {
+        const u64 e = t->e[i].load(std::memory_order_acquire);
+        if (e == 0 || e == v) return e != 0;
+    }
+}
+
 void EmitX64::StaticSlotMap::Kill(u64 k, u32 idx) {
     Table* t = table.load(std::memory_order_relaxed);
     const u64 v = Fp(k) | (idx + 1);
@@ -254,8 +263,7 @@ std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescr
         if (i < static_image.n_blocks && !static_image.Dead(i)) {
             const auto& b = static_image.blocks[i];
             const BlockDescriptor bd{static_image.code_begin + b.off, b.size, 1};
-            if (!static_image.Live(i)) {
-                static_image.SetLive(i, true);
+            if (!sl_map.Has(descriptor.Value(), static_cast<u32>(i))) {
                 sl_map.Set(descriptor.Value(), static_cast<u32>(i), reinterpret_cast<const u64*>(static_image.blocks),
                            sizeof(StaticImage::Block) / sizeof(u64));
                 static_image.registered++;
@@ -339,7 +347,6 @@ void EmitX64::StaticImage::KillAll() {
         return;
     }
     std::memset(dead.w, 0xFF, dead.size() * sizeof(u64));
-    live.assign(live.size(), 0);
     registered = 0;
     all_dead = true;
 }
@@ -832,10 +839,7 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
             const size_t i = static_image.Index(descriptor.Value());
             if (i < static_image.n_blocks && !static_image.Dead(i)) {
                 static_image.Kill(i);
-                if (static_image.Live(i)) {
-                    static_image.SetLive(i, false);
-                    sl_map.Kill(descriptor.Value(), static_cast<u32>(i));
-                }
+                sl_map.Kill(descriptor.Value(), static_cast<u32>(i));
                 known = true;
             }
         }

@@ -474,7 +474,17 @@ protected:
         }
         // idx < 2^31 - 1; descs: the image's block table as u64 words, a block's key at descs[idx * stride] (for growth)
         void Set(u64 k, u32 idx, const u64* descs, size_t stride);
-        void Kill(u64 k, u32 idx);  // marks the slot of (k, idx) killed
+        void Kill(u64 k, u32 idx);  // marks the slot of (k, idx) killed, if it has one
+        bool Has(u64 k, u32 idx) const;
+        template<typename F>
+        void ForEach(F&& f) const {  // f(idx) of each one not killed, in no order
+            const Table* t = table.load(std::memory_order_acquire);
+            for (size_t i = 0; i <= t->mask; i++) {
+                if (const u64 e = t->e[i].load(std::memory_order_acquire); e && !(e & 0x80000000u)) {
+                    f(static_cast<u32>(e & 0x7fffffff) - 1);
+                }
+            }
+        }
         void Clear();
         size_t MemoryBytes() const { return (table.load()->mask + 1) * sizeof(u64); }
         static Table* Alloc(size_t n);
@@ -552,8 +562,7 @@ protected:
             u64 operator[](size_t i) const { return w[i]; }
         };
         ZeroBits dead;
-        ZeroBits live;  // registered in lf_map (static blocks never go into block_descriptors)
-        size_t registered = 0;
+        size_t registered = 0;  // in sl_map (static blocks never go into block_descriptors)
         bool all_dead = false;
         void* map = nullptr;
         size_t map_len = 0;
@@ -567,8 +576,6 @@ protected:
         size_t Index(u64 desc) const;
         bool Dead(size_t i) const { return (dead[i >> 6] >> (i & 63)) & 1; }
         void Kill(size_t i) { dead[i >> 6] |= u64(1) << (i & 63); }
-        bool Live(size_t i) const { return (live[i >> 6] >> (i & 63)) & 1; }
-        void SetLive(size_t i, bool v) { v ? live[i >> 6] |= u64(1) << (i & 63) : live[i >> 6] &= ~(u64(1) << (i & 63)); }
         std::pair<const Link*, const Link*> Sites(u64 target) const;
         // For a ClearCache. The image stays: other threads look blocks up in it without the lock (InStaticImage), and run its
         // code. Its tables were unmapped here, under a thread that read them.
