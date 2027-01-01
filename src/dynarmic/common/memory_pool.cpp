@@ -5,6 +5,8 @@
 
 #include "dynarmic/common/memory_pool.h"
 
+#include <array>
+#include <atomic>
 #include <cstdlib>
 
 namespace Dynarmic::Common {
@@ -12,25 +14,41 @@ namespace Dynarmic::Common {
 Pool::Pool(size_t object_size, size_t initial_pool_size)
         : Pool(object_size, initial_pool_size, initial_pool_size) {}
 
-// x86Sim: a few first slabs kept per thread for the next pool of the same size. The translator makes an IR block
-// (one pool, a 26 KB first slab) per translated block and per instruction it looks at alone (A64MergeInterpretBlocks,
-// the stub-link pass): a malloc + free of 26 KB each time.
+// x86Sim: a few first slabs kept for the next pool. The translator makes an IR block (one pool, a 28 KB first slab) per
+// translated block and per instruction it looks at alone (A64MergeInterpretBlocks, the stub-link pass): a malloc + free
+// each time. The process's, not each thread's: a simulator's idle threads kept 486 of them, 13 MB.
+// All slabs in it have the size of the first one put in.
 namespace {
-struct SlabCache {
-    static constexpr size_t kMax = 4;
-    size_t n = 0;
-    bool dead = false;  // the thread is exiting: no more caching
-    size_t bytes[kMax];
-    char* slabs[kMax];
-    ~SlabCache() {
-        for (size_t i = 0; i < n; i++) {
-            std::free(slabs[i]);
-        }
-        n = 0;
-        dead = true;
+std::array<std::atomic<char*>, 4> kept_slabs{};
+std::atomic<size_t> kept_bytes{0};
+
+bool Keep(char* slab, size_t bytes) {
+    size_t none = 0;
+    if (!kept_bytes.compare_exchange_strong(none, bytes) && none != bytes) {
+        return false;
     }
-};
-thread_local SlabCache t_slab_cache;
+    for (auto& kept : kept_slabs) {
+        char* empty = nullptr;
+        if (!kept.load(std::memory_order_relaxed) && kept.compare_exchange_strong(empty, slab, std::memory_order_release, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+char* TakeKept(size_t bytes) {
+    if (kept_bytes.load(std::memory_order_relaxed) != bytes) {
+        return nullptr;
+    }
+    for (auto& kept : kept_slabs) {
+        if (kept.load(std::memory_order_relaxed)) {
+            if (char* const slab = kept.exchange(nullptr, std::memory_order_acquire)) {
+                return slab;
+            }
+        }
+    }
+    return nullptr;
+}
 }  // namespace
 
 Pool::Pool(size_t object_size, size_t initial_pool_size, size_t max_pool_size)
@@ -42,13 +60,9 @@ Pool::Pool(size_t object_size, size_t initial_pool_size, size_t max_pool_size)
 }
 
 Pool::~Pool() {
-    // The first slab (slabs[0], or current_slab when there is only one) goes back to the thread's cache
-    char* first = slabs.empty() ? current_slab : slabs[0];
-    auto& c = t_slab_cache;
-    if (first && !c.dead && c.n < SlabCache::kMax) {
-        c.bytes[c.n] = initial_bytes;
-        c.slabs[c.n++] = first;
-    } else {
+    // The first slab (slabs[0], or current_slab when there is only one) is kept
+    char* const first = slabs.empty() ? current_slab : slabs[0];
+    if (first && !Keep(first, initial_bytes)) {
         std::free(first);
     }
     if (!slabs.empty()) {
@@ -59,21 +73,20 @@ Pool::~Pool() {
     }
 }
 
+void Pool::DropKept() {
+    for (auto& kept : kept_slabs) {
+        std::free(kept.exchange(nullptr, std::memory_order_acquire));
+    }
+}
+
 void* Pool::Alloc() {
     if (remaining == 0) {
         if (!current_slab) {
-            auto& c = t_slab_cache;
-            for (size_t i = c.n; i-- > 0;) {
-                if (c.bytes[i] == initial_bytes) {
-                    current_slab = c.slabs[i];
-                    c.slabs[i] = c.slabs[--c.n];
-                    c.bytes[i] = c.bytes[c.n];
-                    current_ptr = current_slab;
-                    remaining = slab_size;
-                    break;
-                }
-            }
-            if (!current_slab) {
+            current_slab = TakeKept(initial_bytes);
+            if (current_slab) {
+                current_ptr = current_slab;
+                remaining = slab_size;
+            } else {
                 AllocateNewSlab();
             }
             void* ret = static_cast<void*>(current_ptr);
