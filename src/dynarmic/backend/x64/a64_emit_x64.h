@@ -170,11 +170,6 @@ public:
     void AddThread(A64JitState& state);
     void RemoveThread(A64JitState& state);
 
-    struct PersistEntry {
-        u64 location_descriptor;
-        CodePtr entrypoint;
-        size_t size;
-    };
     /// x86Sim: approximate host bytes held by the emitter's maps, one "name MB" list for memlog.
     std::string MemoryReport() const;
 
@@ -210,6 +205,11 @@ protected:
     const A64::UserConfig conf;
     A64::Jit* jit_interface;
     BlockRangeInformation<u64> block_ranges;
+    void AddBlockRange(const boost::icl::discrete_interval<u64>& range, const IR::LocationDescriptor& block) {
+        if (!conf.only_translates) {
+            block_ranges.AddRange(range, block);
+        }
+    }
 
     struct FastDispatchEntry {
         u64 location_descriptor = 0;  // x86Sim: stored inverted (~desc), so all-zero memory is an empty entry
