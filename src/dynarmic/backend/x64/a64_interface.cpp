@@ -371,6 +371,11 @@ std::size_t Jit::DropLiveTranslations(SharedCode& shared) {
     return bytes;
 }
 
+void Jit::DropFastDispatch(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    shared.emitter.ClearFastDispatchTable();
+}
+
 std::shared_ptr<Jit::SharedCode> Jit::MakeSharedCode(UserConfig conf) {
     ASSERT(conf.shared_translations);
     return std::make_shared<SharedCode>(conf);
