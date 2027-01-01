@@ -84,7 +84,7 @@ EmitX64::LockFreeBlockMap::Table* EmitX64::LockFreeBlockMap::Alloc(size_t n) {
 }
 
 EmitX64::LockFreeBlockMap::LockFreeBlockMap() {
-    table.store(Alloc(size_t{1} << 11), std::memory_order_release);  // most programs have few blocks of their own; it grows
+    table.store(Alloc(kFirstSize), std::memory_order_release);  // most programs have few blocks of their own; it grows
 }
 
 EmitX64::LockFreeBlockMap::~LockFreeBlockMap() {
@@ -218,6 +218,23 @@ void EmitX64::StaticSlotMap::Clear() {
     for (size_t i = 0; i <= t->mask; i++) {
         if (const u64 e = t->e[i].load(std::memory_order_relaxed)) t->e[i].store(e | 0x80000000u, std::memory_order_release);
     }
+}
+
+void EmitX64::LockFreeBlockMap::Release() {
+    if (!used) {
+        return;
+    }
+    Table* t = table.load(std::memory_order_relaxed);
+    const size_t n = t->mask + 1;
+    if (n > kFirstSize) {
+        table.store(Alloc(kFirstSize), std::memory_order_release);
+    }
+    // Readers still in t see zeros (miss), its mask among them; the mapping is never unmapped.
+    madvise(t, 16 + n * sizeof(Entry), MADV_DONTNEED);
+    if (n == kFirstSize) {
+        t->mask = n - 1;
+    }
+    used = 0;
 }
 
 void EmitX64::LockFreeBlockMap::Clear() {

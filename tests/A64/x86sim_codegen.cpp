@@ -788,6 +788,59 @@ TEST_CASE("x86Sim: the image has each of its blocks, on any page, and no others"
     }
 }
 
+// Each process makes the fallbacks of the image's accesses at their first fault, or one that others are forked from makes them all
+// at once (Jit::MakeImageFallbacks): the accesses give the same after either.
+TEST_CASE("x86Sim: the fallbacks of an image's accesses, made one by one or all at once", "[a64][x86sim]") {
+    const std::vector<u32> accesses{0xF9400022, 0xF9000022, 0x39400022, 0x3D800020, 0xB9400C23};  // ldr, str x2; ldrb w2; str q0; ldr w3, [x1, #12]
+    const std::string file = "x86sim_codegen_fallbacks." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    const u64 lo = kCode, hi = kCode + 64 * 4;
+    const auto start = [&](Phone& phone) {
+        phone.env.code.assign(64, kSvc);
+        for (size_t i = 0; i < accesses.size(); i++) {
+            phone.env.code[i * 4] = accesses[i];
+            phone.env.code[i * 4 + 1] = 0xD65F03C0;
+        }
+        phone.Start();
+    };
+    {
+        Phone builder;
+        start(builder);
+        CHECK(A64::Jit::MakeImageFallbacks(*builder.shared) == 0);  // no image
+        for (size_t i = 0; i < accesses.size(); i++) {
+            builder.jit->Pretranslate(kCode + i * 16);
+        }
+        REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) != 0);
+    }
+    for (const bool at_once : {false, true}) {
+        CAPTURE(at_once);
+        Phone phone;
+        start(phone);
+        REQUIRE(A64::Jit::LoadPersistentCache(*phone.shared, file, uuid.data(), 1, lo, hi, true) == accesses.size());
+        if (at_once) {
+            CHECK(A64::Jit::MakeImageFallbacks(*phone.shared) == accesses.size());
+        }
+        for (size_t i = 0; i < accesses.size(); i++) {
+            CAPTURE(i);
+            phone.jit->SetRegister(1, 0x100000);
+            phone.jit->SetRegister(2, 0x1234);
+            phone.jit->SetRegister(30, hi - 4);
+            phone.Run(kCode + i * 16);
+            REQUIRE(phone.env.accesses.size() == 1);
+            CHECK(phone.env.accesses[0].address == (i == 4 ? 0x10000C : 0x100000));
+            CHECK(phone.env.written.size() == (i == 1 || i == 3 ? 1 : 0));
+            if (i == 0) CHECK(phone.jit->GetRegister(2) == Env::At(0x100000));
+            if (i == 1) CHECK(phone.env.written[0][0] == 0x1234);
+            if (i == 2) CHECK(phone.jit->GetRegister(2) == static_cast<u8>(Env::At(0x100000)));
+            if (i == 4) CHECK(phone.jit->GetRegister(3) == static_cast<u32>(Env::At(0x10000C)));
+        }
+        if (at_once) {
+            CHECK(A64::Jit::MakeImageFallbacks(*phone.shared) == 0);
+        }
+    }
+    std::remove(file.c_str());
+}
+
 // What a call returns to comes right behind it in the image, but has a jump of its own to it (A64EmitX64::JoinFinalJump): the blocks before
 // one that is translated again, as its access faulted eight times, are not.
 TEST_CASE("x86Sim: a block of the image that is translated again leaves those before it alone", "[a64][x86sim]") {

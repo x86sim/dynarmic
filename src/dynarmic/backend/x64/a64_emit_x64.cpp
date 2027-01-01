@@ -2716,6 +2716,17 @@ void A64EmitX64::ClearCache() {
     final_jump.reset();
 }
 
+size_t A64EmitX64::MakeImageFallbacks() {
+    std::unique_lock lock{shared_mutex};
+    const size_t before = fallbacks_made.count();
+    code.EnableWriting();
+    for (const u64 callback : fastmem_patch_info.StaticCallbacks()) {
+        MakeFallback(callback & ~kInLoop);
+    }
+    code.DisableWriting();
+    return fallbacks_made.count() - before;
+}
+
 size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
     std::unique_lock lock{shared_mutex};
     if (block_descriptors.empty()) {
@@ -2723,8 +2734,8 @@ size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
     }
     const u8* lo = nullptr;
     const u8* hi = nullptr;
+    lf_map.Release();
     for (const auto& [desc, bd] : block_descriptors) {
-        lf_map.Set(desc.Value(), nullptr);
         const u8* e = static_cast<const u8*>(bd.entrypoint);
         if (!lo || e < lo) {
             lo = e;
