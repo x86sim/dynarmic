@@ -147,6 +147,8 @@ public:
     /// dispatch table. The caller holds the shared lock and knows no thread runs translated code. Returns code bytes
     /// released.
     size_t DropLiveTranslations(const std::vector<CodePtr>& pinned);
+    /// x86Sim: gives back the fast dispatch table's memory (callers hold the shared lock; threads may be running).
+    void ClearFastDispatchTable();
 
     /// x86Sim: every link to its unlinked form, before a ClearCache while threads run translated code
     void UnlinkAll();
@@ -230,7 +232,6 @@ protected:
         FastDispatchEntry* data;
         bool mapped;  // by itself, not with the code
     } fast_dispatch_table{code};
-    void ClearFastDispatchTable();
     std::vector<A64JitState*> threads;  // under shared_mutex
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs)
     // What the code being emitted has there: UserConfig::pinned_regs, or in a loop with a map of its own that one's
