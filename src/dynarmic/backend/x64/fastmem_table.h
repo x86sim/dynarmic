@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <mcl/stdint.hpp>
@@ -52,13 +53,13 @@ public:
         u16 cb;
     };
     static_assert(sizeof(StaticEntry) == 8);
-    void SetStatic(u64 sbase, const StaticEntry* e, size_t n, std::vector<u64> cbs) {
+    void SetStatic(u64 sbase, const StaticEntry* e, size_t n, std::span<const u64> cbs) {  // (the caller's, as the entries)
         static_base = sbase;
         static_entries = e;
         static_n = n;
-        static_callbacks = std::move(cbs);
+        static_callbacks = cbs;
     }
-    const std::vector<u64>& StaticCallbacks() const { return static_callbacks; }
+    std::span<const u64> StaticCallbacks() const { return static_callbacks; }
     template<typename F>
     void ForEachStatic(F&& f) const {
         for (size_t i = 0; i < static_n; i++) {
@@ -116,6 +117,7 @@ public:
         sorted = 0;
         static_n = 0;
         static_entries = nullptr;
+        static_callbacks = {};
     }
 
     // x86sim-retail: the live-translated blocks' entries go, their memory with them; the static image's stay.
@@ -154,7 +156,7 @@ private:
     u64 static_base = 0;
     const StaticEntry* static_entries = nullptr;
     size_t static_n = 0;
-    std::vector<u64> static_callbacks;
+    std::span<const u64> static_callbacks;
     size_t sorted = 0;
     std::vector<Entry, MetaAlloc<Entry, kMetaFastmem>> entries;
     tsl::robin_map<u64, FastmemPatchInfo> overflow;

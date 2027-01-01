@@ -527,6 +527,7 @@ public:
     u64* shared_invalidate_gen = nullptr;  // SharedCode::invalidate_gen (bumped when a block is retranslated checked)
 protected:
     std::vector<FastmemTable::StaticEntry> static_fm_own;  // static fastmem sites when the index file is not mapped
+    std::vector<u64> static_cbs_own;
     void PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete);
     bool MapStaticIndex(const std::string& idx_path, u8* begin);
     tsl::robin_map<u64, DoNotFastmemMarker> fastmem_recompile_markers;
