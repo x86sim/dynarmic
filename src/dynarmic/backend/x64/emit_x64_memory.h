@@ -159,7 +159,7 @@ template<>
     return true;
 }
 [[maybe_unused]] inline bool ChecksAddress(const A64EmitContext& ctx) {
-    return !FastmemUnchecked(ctx.conf) || ctx.checked_memory;
+    return !FastmemUnchecked(ctx.conf);
 }
 
 template<typename EmitContext>
@@ -176,19 +176,19 @@ template<>
 
     if (FastmemUnchecked(ctx.conf)) {
         // x86Sim RAM 3: the hardware checks (non-canonical -> #GP -> fastmem fault handler). r13 is a free register
-        // here; a block whose accesses faulted often gets the inline check (A64EmitX64::OnFastmemFault).
-        if (ctx.checked_memory) {
-            if (!tmp) {
-                tmp = ctx.reg_alloc.ScratchGpr();
-            }
-            code.mov(*tmp, vaddr);
-            code.shr(*tmp, int(ctx.conf.fastmem_address_space_bits));
-            code.jnz(abort, code.T_NEAR);
-            require_abort_handling = true;
-        } else {
-            require_abort_handling = false;
+        // here; a block whose accesses faulted often drops the top byte first, which is a tag that Arm ignores as well
+        // (A64EmitX64::OnFastmemFault). Any other address that is none faults still.
+        require_abort_handling = false;
+        if (!ctx.drops_tags) {
+            return vaddr;
         }
-        return vaddr;
+        if (!tmp) {
+            tmp = ctx.reg_alloc.ScratchGpr();
+        }
+        code.mov(*tmp, vaddr);
+        code.shl(*tmp, 8);
+        code.shr(*tmp, 8);
+        return *tmp;
     } else if (unused_top_bits == 0) {
         return r13 + vaddr;
     } else if (ctx.conf.silently_mirror_fastmem) {
@@ -424,8 +424,8 @@ void EmitExclusiveSlotPointer(BlockOfCode& code, const UserConfig& conf, Xbyak::
 // x86Sim: the thread's reservation is its own and in its A64JitState: exclusives need no register for it
 template<typename EmitContext>
 bool OwnReservation(const EmitContext& ctx) {
-    if constexpr (requires { ctx.checked_memory; }) {
-        return SharedTranslations(ctx.conf) && ctx.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && !ctx.checked_memory;
+    if constexpr (requires { ctx.drops_tags; }) {
+        return SharedTranslations(ctx.conf) && ctx.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
     } else {
         return false;
     }

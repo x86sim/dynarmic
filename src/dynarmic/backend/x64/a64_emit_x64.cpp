@@ -94,6 +94,12 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
 }
 
 static size_t g_fd_entries = 0x40000;
+static u64 g_tagged_lo = 0, g_tagged_hi = 0;
+
+void SetTaggedCode(u64 lo, u64 hi) {
+    g_tagged_lo = lo;
+    g_tagged_hi = hi;
+}
 
 void SetFastDispatchEntries(size_t n) {
     if (n >= 0x1000 && n <= 0x100000 && (n & (n - 1)) == 0) {
@@ -164,7 +170,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 // x86Sim RAM 3: unchecked fastmem faults on an address above 47 bits (Swift's tagged _StringObject pointers,
 // Darwin's top-byte tags). A site that keeps faulting (a few hot Swift string accessors) is not worth a signal per
-// access: after kCheckAfterFaults its block is invalidated and retranslated with the inline check (checked_blocks).
+// access: after kCheckAfterFaults its block is invalidated and retranslated to drop the tags itself (checked_blocks).
 // Runs in the SIGSEGV handler with the emitter lock held, like dynarmic's recompile_on_fastmem_failure; the faulting
 // thread returns into the old code, which stays in the cache (invalidation only unlinks).
 void A64EmitX64::OnFastmemFault(u64 rip) {
@@ -461,7 +467,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     }
     A64EmitContext ctx{conf, reg_alloc, block};
     ctx.pinned_guest_regs = registers.pinned_guest_regs;
-    ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+    const u64 first_pc = A64::LocationDescriptor{block.Location()}.PC();
+    ctx.drops_tags = (first_pc >= g_tagged_lo && first_pc < g_tagged_hi) || (!checked_blocks.empty() && checked_blocks.count(block.Location().Value()));
     const bool masks_traps = ctx.nan_traps && !nan_test_blocks.empty() && nan_test_blocks.count(block.Location().Value());
     if (masks_traps) {
         ctx.nan_traps = false;
@@ -748,9 +755,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     // a missing one leads, finds blocks by the PC, and that is where it came from.
     const auto first_of_loop = enters_loop ? block_descriptors.find(IR::LocationDescriptor{descriptor.InLoop(descriptor.PC())}) : block_descriptors.end();
     const bool has_loop = !enters_loop || (first_of_loop != block_descriptors.end() && first_of_loop->second.persistable);
-    // Track persistable blocks (no host calls; PC filter applied at save time). One with checks of its addresses (checked_blocks) calls
-    // fallbacks itself, which exist only where a process needed them (MakeFallback): the processes that need the block translate it.
-    if (!ctx.has_host_call && !ctx.IsSingleStep() && !ctx.checked_memory && has_loop) {
+    // Track persistable blocks (no host calls; PC filter applied at save time).
+    if (!ctx.has_host_call && !ctx.IsSingleStep() && has_loop) {
         block_descriptors.find(descriptor).value().persistable = 1;
         bd.persistable = 1;
         if (far_pages.empty()) {

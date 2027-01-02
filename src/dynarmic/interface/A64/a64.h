@@ -118,6 +118,9 @@ public:
     static void SetHostCallStubs(void* base, std::size_t bytes);
     /// x86Sim: FastDispatch table entries (power of two, 4K-1M) for emitters created after this call.
     static void SetFastDispatchEntries(std::size_t n);
+    /// x86Sim: code whose pointers carry tags in their top byte, for blocks translated after this call: they drop it from the
+    /// start (fastmem_unchecked), where others fault eight times first. The Objective-C runtime of an arm64e iOS is such code.
+    static void SetTaggedCode(std::uint64_t lo, std::uint64_t hi);
     /// x86Sim: AOT. Location descriptors of the blocks in a saved cache, in the order of their code (empty on mismatch or failure).
     /// build_id 0 accepts any build (the hot set outlives codegen changes; only the image UUID must match).
     static std::vector<std::uint64_t> ReadPersistentDescriptors(const std::string& path,
