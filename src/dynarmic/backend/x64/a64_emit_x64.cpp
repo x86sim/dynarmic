@@ -2067,14 +2067,17 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         map_path = path + hex;
         // Speed 7: one process at a time builds and publishes the .map/.idx; the others wait here and map them
         // (with every daemon on the image, ~25 processes start together and each built a private copy).
-        // x86Sim (#447): only a process that may write takes it. The .idx is published after the .map and neither changes
-        // once published, so with the .idx there a process maps both without the lock (one process stalled under it, in
-        // swap for minutes, held up every process starting with this layout, on every phone).
-        const auto indexed = [&] { return access((map_path + ".idx").c_str(), F_OK) == 0; };
-        if (!indexed()) {
+        // x86Sim (#447): only a process that may write takes it. Neither file changes once published, so with both there a
+        // process maps them without the lock (one process stalled under it, in swap for minutes, held up every process
+        // starting with this layout, on every phone).
+        const auto published = [&] {
+            struct stat ms {};
+            return access((map_path + ".idx").c_str(), F_OK) == 0 && stat(map_path.c_str(), &ms) == 0 && static_cast<u64>(ms.st_size) == end_u64 - floor_u;
+        };
+        if (!published()) {
             lock();
         }
-        if (!indexed() && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {  // (with ASLR every process has its own layout)
+        if (!published() && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {  // (with ASLR every process has its own layout)
             WriteSharedImage(fileno(f), map_path, cache_lo, cache_hi);
         }
         const int mfd = open(map_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -2442,7 +2445,7 @@ struct A64EmitX64::IndexHeader {
 };
 
 // Speed 7: the first process with a layout writes the image's code, relocated and linked for it (.map), and the tables of its blocks,
-// links and fastmem sites (.idx), both published with link(); every process with the layout maps them. Written a piece at a time:
+// links and fastmem sites (.idx); every process with the layout maps them. Written a piece at a time:
 // with the code and the tables in private memory first, this took 4 GB for an image of 1.7.
 bool A64EmitX64::WriteSharedImage(int image, const std::string& map_path, u64 cache_lo, u64 cache_hi) {
     struct stat st {};
@@ -2635,9 +2638,10 @@ bool A64EmitX64::WriteSharedImage(int image, const std::string& map_path, u64 ca
     }
     code.DisableWriting();
     put(idx_fd, &h, sizeof h, 0);
-    // link, not rename: the first file stays, and every process maps it. The index last: with it there, both are complete.
-    return ok && ftruncate(map_fd, static_cast<off_t>(end_u - floor_u)) == 0 && (link(map_tmp.c_str(), map_path.c_str()) == 0 || errno == EEXIST) &&
-           (link(idx_tmp.c_str(), idx_path.c_str()) == 0 || errno == EEXIST);
+    // On disk before they get their names: after a crash of the host a file can have its size and zeros for its content, and every
+    // process would run those. The index last; whoever writes has the lock, and replaces what is not usable.
+    return ok && ftruncate(map_fd, static_cast<off_t>(end_u - floor_u)) == 0 && fdatasync(map_fd) == 0 && fdatasync(idx_fd) == 0 &&
+           rename(map_tmp.c_str(), map_path.c_str()) == 0 && rename(idx_tmp.c_str(), idx_path.c_str()) == 0;
 }
 
 // Speed 10: adopt a published, complete .idx without the image parse (see LoadPersistentCache). The file was written
