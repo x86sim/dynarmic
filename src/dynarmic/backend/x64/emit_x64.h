@@ -422,7 +422,7 @@ protected:
         std::atomic<Table*> table{nullptr};
         size_t used = 0;
         LockFreeBlockMap();
-        static constexpr size_t kFirstSize = size_t{1} << 11;
+        static constexpr size_t kFirstSize = size_t{1} << 8;
         ~LockFreeBlockMap();
         static size_t Hash(u64 k) { return (k * 0x9E3779B97F4A7C15ull) >> 24; }
         CodePtr Lookup(u64 k) const {

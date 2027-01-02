@@ -109,10 +109,6 @@ void SetFastDispatchEntries(size_t n) {
     }
 }
 
-size_t A64EmitX64::NextFastDispatchEntries() {
-    return g_fd_entries;
-}
-
 A64EmitX64::FastDispatchStorage::FastDispatchStorage(BlockOfCode& code) : size(g_fd_entries) {
     const size_t bytes = Bytes();
     ASSERT(bytes <= BlockOfCode::kRoomAfterCode);
@@ -141,6 +137,9 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     ASSERT_MSG(conf.pinned_regs.size() <= A64::PinnedRegisters::kCalleeSaved || (conf.shared_translations && FastmemUnchecked(conf)), "too many pinned registers for this configuration");
     conf.pinned_regs.ForEach([](int guest, int) { ASSERT_MSG(guest != 32, "NZCV: a register that C++ keeps"); }, A64::PinnedRegisters::kCalleeSaved);
     keeps_lookup_tables = !conf.only_translates;
+    if (!FastDispatchGrows()) {
+        fast_dispatch_entries = fast_dispatch_table.size;  // the emitted code fills it, and counts nothing
+    }
     GenMemory128Accessors();
     GenPinnedRoutines();
     GenFastmemFallbacks();
@@ -3028,13 +3027,13 @@ __attribute__((target("sse4.2"))) u64 FastDispatchCrc(u64 desc, u64 table) {
 }  // namespace
 
 // Same slot as the emitted lookup: crc32(desc, table address) (SSE4.2) & mask, mask in bytes.
-A64EmitX64::FastDispatchEntry* A64EmitX64::FastDispatchSlot(u64 location_descriptor) const {
+A64EmitX64::FastDispatchEntry* A64EmitX64::FastDispatchSlot(u64 location_descriptor, size_t entries) const {
     const u64 base = reinterpret_cast<u64>(fast_dispatch_table.data);
     u64 h = location_descriptor;
     if (code.HasHostFeature(HostFeature::SSE42)) {
         h = FastDispatchCrc(location_descriptor, base);
     }
-    return reinterpret_cast<FastDispatchEntry*>(base + (static_cast<u32>(h) & static_cast<u32>(fast_dispatch_table_mask)));
+    return reinterpret_cast<FastDispatchEntry*>(base + (static_cast<u32>(h) & static_cast<u32>((entries - 1) << 4)));
 }
 
 bool A64EmitX64::GetBlockFillsFastDispatch() {
@@ -3060,15 +3059,39 @@ static inline void FastDispatchStore16(void* p, __m128i v) {
 }
 
 CodePtr A64EmitX64::FastDispatchProbe(u64 location_descriptor) const {
-    const __m128i v = FastDispatchLoad16(FastDispatchSlot(location_descriptor));
+    const __m128i v = FastDispatchLoad16(FastDispatchSlot(location_descriptor, __atomic_load_n(&fast_dispatch_entries, __ATOMIC_RELAXED)));
     if (~static_cast<u64>(_mm_cvtsi128_si64(v)) != location_descriptor) {
         return nullptr;
     }
     return reinterpret_cast<CodePtr>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)));
 }
 
+// An entry is only ever where the size in use puts it, and the rest of the table is empty: a thread that still looks with the
+// size before finds it there, or nothing, and asks GetBlock.
+void A64EmitX64::UseFastDispatchEntries(size_t n) {
+    __atomic_store_n(&fast_dispatch_entries, n, __ATOMIC_RELAXED);
+    __atomic_store_n(fast_dispatch_mask, static_cast<u32>((n - 1) << 4), __ATOMIC_RELAXED);
+}
+
+void A64EmitX64::GrowFastDispatchTable() {
+    const size_t n = fast_dispatch_entries;
+    for (FastDispatchEntry* entry = fast_dispatch_table.data; entry != fast_dispatch_table.data + n; entry++) {
+        const __m128i v = FastDispatchLoad16(entry);
+        const u64 key = static_cast<u64>(_mm_cvtsi128_si64(v));
+        if (FastDispatchEntry* const to = FastDispatchSlot(~key, 2 * n); key != 0 && to != entry) {
+            FastDispatchStore16(to, v);
+            FastDispatchStore16(entry, _mm_setzero_si128());
+        }
+    }
+    UseFastDispatchEntries(2 * n);
+}
+
 void A64EmitX64::FastDispatchFill(u64 location_descriptor, CodePtr code_ptr) {
-    FastDispatchStore16(FastDispatchSlot(location_descriptor),
+    const u64 had = ~__atomic_load_n(&FastDispatchSlot(location_descriptor, fast_dispatch_entries)->location_descriptor, __ATOMIC_RELAXED);
+    if (had == ~u64(0) && ++fast_dispatch_used > fast_dispatch_entries / 16 && fast_dispatch_entries < fast_dispatch_table.size) {
+        GrowFastDispatchTable();
+    }
+    FastDispatchStore16(FastDispatchSlot(location_descriptor, fast_dispatch_entries),
                         _mm_set_epi64x(static_cast<s64>(reinterpret_cast<u64>(code_ptr)), static_cast<s64>(~location_descriptor)));
 }
 
@@ -3078,7 +3101,11 @@ void A64EmitX64::ClearFastDispatchTable() {
     }
     // x86Sim: keys are stored inverted (empty = all-zero bytes), so a clear drops the pages instead of writing 4 MB
     // per process; a concurrent reader sees either the old entry or zeros (a miss).
-    madvise(fast_dispatch_table.data, fast_dispatch_table_size * sizeof(FastDispatchEntry), MADV_DONTNEED);
+    if (FastDispatchGrows()) {
+        UseFastDispatchEntries(kFirstFastDispatchEntries);
+        fast_dispatch_used = 0;
+    }
+    madvise(fast_dispatch_table.data, fast_dispatch_table.Bytes(), MADV_DONTNEED);
     // after it, see GenTerminalHandlers
     _mm_mfence();
     for (A64JitState* const t : threads) {
@@ -3286,6 +3313,15 @@ bool A64EmitX64::LoadLoopRegisters(A64JitState& state, u64 rip, const std::array
     return true;
 }
 
+// Its number is changed while threads run it (UseFastDispatchEntries), so it lies within 8 aligned bytes
+void A64EmitX64::EmitFastDispatchMask(Xbyak::Reg32 reg) {
+    while ((code.getCurr<u64>() + 2) % 8 > 4) {
+        code.nop();
+    }
+    code.and_(reg, static_cast<u32>((fast_dispatch_entries - 1) << 4));
+    fast_dispatch_mask = reinterpret_cast<u32*>(code.getCurr<u64>() - 4);
+}
+
 void A64EmitX64::GenTerminalHandlers() {
     // PC ends up in rdx, location_descriptor ends up in rbx
     const auto calculate_location_descriptor = [this] {
@@ -3391,7 +3427,7 @@ void A64EmitX64::GenTerminalHandlers() {
         if (code.HasHostFeature(HostFeature::SSE42)) {
             code.crc32(rdx, rsi);
         }
-        code.and_(edx, fast_dispatch_table_mask);
+        EmitFastDispatchMask(edx);
         code.lea(rdx, ptr[rsi + rdx]);
         if (conf.shared_translations) {
             // Entries are read and written as one aligned 16-byte access (atomic on AVX-capable x86): another
@@ -3475,7 +3511,7 @@ void A64EmitX64::GenTerminalHandlers() {
         if (code.HasHostFeature(HostFeature::SSE42)) {
             code.crc32(code.ABI_PARAM1, code.ABI_PARAM2);
         }
-        code.and_(code.ABI_PARAM1.cvt32(), fast_dispatch_table_mask);
+        code.and_(code.ABI_PARAM1.cvt32(), static_cast<u32>((fast_dispatch_table.size - 1) << 4));  // (only where the table does not grow)
         code.lea(code.ABI_RETURN, code.ptr[code.ABI_PARAM2 + code.ABI_PARAM1]);
         code.ret();
         PerfMapRegister(fast_dispatch_table_lookup, code.getCurr(), "a64_fast_dispatch_table_lookup");
@@ -5313,8 +5349,10 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     EmitX64::Unpatch(location);
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
-        auto& entry = (*fast_dispatch_table_lookup)(location.Value());
+        // not by the emitted lookup: its size is changed in the code, and this core may still have the one before
+        auto& entry = conf.shared_translations ? *FastDispatchSlot(location.Value(), fast_dispatch_entries) : (*fast_dispatch_table_lookup)(location.Value());
         if (conf.shared_translations) {
+            fast_dispatch_used -= entry.location_descriptor != 0;
             _mm_store_si128(reinterpret_cast<__m128i*>(&entry), _mm_setzero_si128());
             // after the large table's entry, see there (GenTerminalHandlers); a location with another FPCR is in the large one only
             _mm_mfence();
