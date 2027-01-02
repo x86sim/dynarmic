@@ -801,6 +801,10 @@ public:
         jit_state.SetPstate(value);
     }
 
+    void DropThreadDispatch() {
+        jit_state.DropDispatch();
+    }
+
     void ClearExclusiveState() {
         jit_state.exclusive_state = 0;
     }
@@ -1558,6 +1562,10 @@ u32 Jit::GetPstate() const {
 
 void Jit::SetPstate(u32 value) {
     impl->SetPstate(value);
+}
+
+void Jit::DropThreadDispatch() {
+    impl->DropThreadDispatch();
 }
 
 void Jit::ClearExclusiveState() {

@@ -81,6 +81,9 @@ public:
     /// x86Sim: gives back the memory of the fast dispatch table alone, a cache of block lookups: an idle process's pages of
     /// it. What runs next fills it again. Guest threads may be running.
     static void DropFastDispatch(SharedCode& shared);
+    /// x86Sim: gives back the memory of this Jit's own table of lookups in front of that one, 16 KB. Only the thread that runs
+    /// this Jit, outside Run or in a callback.
+    void DropThreadDispatch();
     /// x86Sim: frees the memory kept for the next translation, up to 112 KB in a process. Any thread, at any time.
     static void DropScratch();
     /// x86Sim Speed 31: descriptors of the blocks this process translated itself (not the image's), persistable ones
