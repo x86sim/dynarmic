@@ -83,6 +83,8 @@ public:
     static void DropFastDispatch(SharedCode& shared);
     /// x86Sim: frees the memory kept for the next translation, up to 112 KB in a process. Any thread, at any time.
     static void DropScratch();
+    /// x86Sim: forgets how often the blocks that are interpreted ran, and gives that table's memory back. Guest threads may be running.
+    static void DropInterpretedCounts(SharedCode& shared);
     /// x86Sim Speed 31: descriptors of the blocks this process translated itself (not the image's), persistable ones
     /// with a guest PC in [lo, hi) (training feedback from processes that run on the AOT image).
     static std::vector<std::uint64_t> GetDynamicDescriptors(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
