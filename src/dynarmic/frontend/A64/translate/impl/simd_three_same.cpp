@@ -130,12 +130,11 @@ enum class ComparisonType {
     AbsoluteGT
 };
 
-bool FPCompareRegister(TranslatorVisitor& v, bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd, ComparisonType type) {
-    if (sz && !Q) {
+bool FPCompareRegister(TranslatorVisitor& v, bool Q, size_t esize, Vec Vm, Vec Vn, Vec Vd, ComparisonType type) {
+    if (esize == 64 && !Q) {
         return v.ReservedValue();
     }
 
-    const size_t esize = sz ? 64 : 32;
     const size_t datasize = Q ? 128 : 64;
 
     const IR::U128 operand1 = v.V(datasize, Vn);
@@ -648,12 +647,20 @@ bool TranslatorVisitor::FABD_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
     return true;
 }
 
+bool TranslatorVisitor::FACGE_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    return FPCompareRegister(*this, Q, 16, Vm, Vn, Vd, ComparisonType::AbsoluteGE);
+}
+
 bool TranslatorVisitor::FACGE_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
-    return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::AbsoluteGE);
+    return FPCompareRegister(*this, Q, sz ? 64 : 32, Vm, Vn, Vd, ComparisonType::AbsoluteGE);
+}
+
+bool TranslatorVisitor::FACGT_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    return FPCompareRegister(*this, Q, 16, Vm, Vn, Vd, ComparisonType::AbsoluteGT);
 }
 
 bool TranslatorVisitor::FACGT_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
-    return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::AbsoluteGT);
+    return FPCompareRegister(*this, Q, sz ? 64 : 32, Vm, Vn, Vd, ComparisonType::AbsoluteGT);
 }
 
 bool TranslatorVisitor::FADD_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
@@ -775,26 +782,27 @@ bool TranslatorVisitor::FMLS_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
 }
 
 bool TranslatorVisitor::FCMEQ_reg_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
-    const size_t datasize = Q ? 128 : 64;
-
-    const IR::U128 lhs = V(datasize, Vn);
-    const IR::U128 rhs = V(datasize, Vm);
-    const IR::U128 result = ir.FPVectorEqual(16, lhs, rhs);
-
-    V(datasize, Vd, result);
-    return true;
+    return FPCompareRegister(*this, Q, 16, Vm, Vn, Vd, ComparisonType::EQ);
 }
 
 bool TranslatorVisitor::FCMEQ_reg_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
-    return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::EQ);
+    return FPCompareRegister(*this, Q, sz ? 64 : 32, Vm, Vn, Vd, ComparisonType::EQ);
+}
+
+bool TranslatorVisitor::FCMGE_reg_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    return FPCompareRegister(*this, Q, 16, Vm, Vn, Vd, ComparisonType::GE);
 }
 
 bool TranslatorVisitor::FCMGE_reg_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
-    return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::GE);
+    return FPCompareRegister(*this, Q, sz ? 64 : 32, Vm, Vn, Vd, ComparisonType::GE);
+}
+
+bool TranslatorVisitor::FCMGT_reg_3(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    return FPCompareRegister(*this, Q, 16, Vm, Vn, Vd, ComparisonType::GT);
 }
 
 bool TranslatorVisitor::FCMGT_reg_4(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
-    return FPCompareRegister(*this, Q, sz, Vm, Vn, Vd, ComparisonType::GT);
+    return FPCompareRegister(*this, Q, sz ? 64 : 32, Vm, Vn, Vd, ComparisonType::GT);
 }
 
 bool TranslatorVisitor::AND_asimd(bool Q, Vec Vm, Vec Vn, Vec Vd) {

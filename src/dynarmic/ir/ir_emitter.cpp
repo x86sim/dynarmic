@@ -2684,6 +2684,8 @@ U128 IREmitter::FPVectorFromUnsignedFixed(size_t esize, const U128& a, size_t fb
 
 U128 IREmitter::FPVectorGreater(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
     switch (esize) {
+    case 16:
+        return Inst<U128>(Opcode::FPVectorGreater16, a, b, Imm1(fpcr_controlled));
     case 32:
         return Inst<U128>(Opcode::FPVectorGreater32, a, b, Imm1(fpcr_controlled));
     case 64:
@@ -2694,6 +2696,8 @@ U128 IREmitter::FPVectorGreater(size_t esize, const U128& a, const U128& b, bool
 
 U128 IREmitter::FPVectorGreaterEqual(size_t esize, const U128& a, const U128& b, bool fpcr_controlled) {
     switch (esize) {
+    case 16:
+        return Inst<U128>(Opcode::FPVectorGreaterEqual16, a, b, Imm1(fpcr_controlled));
     case 32:
         return Inst<U128>(Opcode::FPVectorGreaterEqual32, a, b, Imm1(fpcr_controlled));
     case 64:

@@ -5,7 +5,9 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cstdlib>
 #include <vector>
 
 #include <boost/variant/get.hpp>
@@ -2688,6 +2690,74 @@ TEST_CASE("A64: SCVTF and UCVTF of a general register to a half", "[a64]") {
     env.ticks_left = 2;
     jit.Run();
     REQUIRE(env.pcs == std::vector<u64>{4});
+}
+
+TEST_CASE("A64: FCMGT, FCMGE, FCMLE, FCMLT, FACGT and FACGE of vectors of halves", "[a64]") {
+    constexpr u32 IOC = 1, FZ16 = 1 << 19, FZ = 1 << 24, DN = 1 << 25, AHP = 1 << 26;
+
+    struct Comparison {
+        u32 instruction;  // v0.8h, v1.8h, v2.8h or #0.0
+        bool with_zero;
+        bool (*holds)(int n, int m);
+    };
+    const Comparison comparisons[] = {
+        {0x6EC22420, false, [](int n, int m) { return n > m; }},                       // fcmgt
+        {0x6E422420, false, [](int n, int m) { return n >= m; }},                      // fcmge
+        {0x6EC22C20, false, [](int n, int m) { return std::abs(n) > std::abs(m); }},   // facgt
+        {0x6E422C20, false, [](int n, int m) { return std::abs(n) >= std::abs(m); }},  // facge
+        {0x4EF8C820, true, [](int n, int) { return n > 0; }},                          // fcmgt #0.0
+        {0x6EF8C820, true, [](int n, int) { return n >= 0; }},                         // fcmge #0.0
+        {0x6EF8D820, true, [](int n, int) { return n <= 0; }},                         // fcmle #0.0
+        {0x4EF8E820, true, [](int n, int) { return n < 0; }},                          // fcmlt #0.0
+    };
+
+    std::vector<u16> halves{0, 1, 2, 0x3FF, 0x400, 0x401, 0x3C00, 0x3C01, 0x7BFF, 0x7C00, 0x7C01, 0x7DFF, 0x7E00, 0x7FFF};
+    for (size_t i = 0; i < 14; i++) {
+        halves.push_back(halves[i] | 0x8000);
+    }
+    const auto is_nan = [](u16 x) { return (x & 0x7FFF) > 0x7C00; };
+
+    for (const auto& [instruction, with_zero, holds] : comparisons) {
+        for (const size_t lanes : {4, 8}) {
+            A64TestEnv env;
+            A64::Jit jit{A64::UserConfig{&env}};
+            env.code_mem = {lanes == 8 ? instruction : instruction & ~0x40000000u, 0x14000000};  // b .
+
+            for (const u32 fpcr : {0u, FZ16, FZ, DN, AHP}) {
+                jit.SetFpcr(fpcr);
+                // the order of two halves is the order of these
+                const auto order = [&](u16 x) {
+                    const int magnitude = fpcr == FZ16 && (x & 0x7C00) == 0 ? 0 : x & 0x7FFF;
+                    return (x & 0x8000) != 0 ? -magnitude : magnitude;
+                };
+                for (const u16 n : halves) {
+                    for (const u16 m : halves) {
+                        // the pair in one lane, numbers in the others, and NaNs above a .4h, where nothing looks at them
+                        std::array<u16, 8> vn, vm, expected{};
+                        const size_t lane = RandInt<size_t>(0, lanes - 1);
+                        const auto other = [&](size_t i) -> u16 { return i < lanes ? RandInt<u16>(0, 0xFFFF) & 0xBFFF : 0x7E00; };
+                        for (size_t i = 0; i < 8; i++) {
+                            vn[i] = i == lane ? n : other(i);
+                            vm[i] = i == lane ? m : other(i);
+                            if (i < lanes && !is_nan(vn[i]) && (with_zero || !is_nan(vm[i]))) {
+                                expected[i] = holds(order(vn[i]), order(vm[i])) ? 0xFFFF : 0;
+                            }
+                        }
+                        CAPTURE(instruction, lanes, fpcr, n, m, lane);
+                        jit.SetPC(0);
+                        jit.SetFpsr(0);
+                        jit.SetVector(0, {~u64(0), ~u64(0)});
+                        jit.SetVector(1, std::bit_cast<Vector>(vn));
+                        jit.SetVector(2, std::bit_cast<Vector>(vm));
+                        env.ticks_left = 2;
+                        jit.Run();
+                        REQUIRE(jit.GetVector(0) == std::bit_cast<Vector>(expected));
+                        REQUIRE(jit.GetFpsr() == (is_nan(n) || (!with_zero && is_nan(m)) ? IOC : 0));
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("A64: CLREX ends a reservation", "[a64]") {
