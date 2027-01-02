@@ -223,16 +223,16 @@ protected:
     // x86Sim: 64K entries (1 MB) instead of 1M (16 MB, all touched when cleared): there is one Jit per guest thread
     // x86Sim: 256K entries (4 MB); 64K thrashed with 175K-750K-block hot sets (SpringBoard startup: ~35% in GetBlock).
     // x86Sim Speed 7: set per process before the emitter exists (SetFastDispatchEntries): 64K for daemons.
-    // That is the most: the table uses its first page, and twice as much each time too many entries took another's place
+    // That is the most: the table uses its first page, and twice as much each time more than 1 in 16 of its places are taken
     // (FastDispatchFill). Spread over all of it, the entries of a phone's processes, 4 MB, touched 42 MB.
     static constexpr size_t kFirstFastDispatchEntries = 4096 / 16;
     size_t fast_dispatch_entries = kFirstFastDispatchEntries;  // written under shared_mutex
-    size_t fast_dispatch_replaced = 0;                         // since it was made this big
-    std::array<u32*, 2> fast_dispatch_masks{};                 // the same in the code
+    size_t fast_dispatch_used = 0;                             // its places that are taken
+    u32* fast_dispatch_mask = nullptr;                         // the size in the dispatcher's code
     bool FastDispatchGrows() const { return conf.shared_translations && GetBlockFillsFastDispatch(); }
     void UseFastDispatchEntries(size_t n);
     void GrowFastDispatchTable();
-    void EmitFastDispatchMask(Xbyak::Reg32 reg, size_t which);
+    void EmitFastDispatchMask(Xbyak::Reg32 reg);
     // x86Sim: mapped right after the code cache (a fixed address relative to it, so code that embeds the table's
     // address is identical in processes with the same code cache address: shared AOT image). 16-byte atomic entries.
     struct FastDispatchStorage {
