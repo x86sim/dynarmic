@@ -51,6 +51,18 @@ struct A64JitState {
     /// No guest PC that belongs to entry i
     static constexpr u64 NoDispatch(size_t i) { return i == 0 ? 4 : 0; }
 
+    /// Empties these entries. It writes only to those that have something: an idle thread's table has no memory (DropDispatch).
+    void EmptyDispatch(size_t from, size_t to) {
+        for (size_t i = from; i < to; i++) {
+            if (__atomic_load_n(&dispatch[i].pc, __ATOMIC_ACQUIRE) != NoDispatch(i)) {
+                __atomic_store_n(&dispatch[i].pc, NoDispatch(i), __ATOMIC_RELEASE);
+            }
+        }
+    }
+    /// Empties the table and gives its whole pages back. Only the thread itself, and not from translated code, which reads an
+    /// entry in two steps. Zeros are an empty entry, but for the first one: its page stays.
+    void DropDispatch();
+
     u64 pc = 0;
     std::array<u64, 31> reg{};
     u64 sp = 0;

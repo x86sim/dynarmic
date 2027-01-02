@@ -3110,9 +3110,7 @@ void A64EmitX64::ClearFastDispatchTable() {
     // after it, see GenTerminalHandlers
     _mm_mfence();
     for (A64JitState* const t : threads) {
-        for (size_t i = 0; i < t->dispatch.size(); i++) {
-            __atomic_store_n(&t->dispatch[i].pc, A64JitState::NoDispatch(i), __ATOMIC_RELEASE);
-        }
+        t->EmptyDispatch(0, t->dispatch.size());
     }
 }
 

@@ -5,11 +5,25 @@
 
 #include "dynarmic/backend/x64/a64_jitstate.h"
 
+#include <sys/mman.h>
+
 #include <mcl/bit/bit_field.hpp>
 
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 
 namespace Dynarmic::Backend::X64 {
+
+void A64JitState::DropDispatch() {
+    constexpr u64 kPage = 4096;
+    static_assert(kPage % sizeof(Dispatch) == 0);
+    const u64 table = reinterpret_cast<u64>(dispatch.data()), end = reinterpret_cast<u64>(dispatch.data() + dispatch.size());
+    const u64 lo = (table + sizeof(Dispatch) + kPage - 1) & ~(kPage - 1), hi = end & ~(kPage - 1);
+    if (madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED) != 0) {
+        return EmptyDispatch(0, dispatch.size());
+    }
+    EmptyDispatch(0, (lo - table) / sizeof(Dispatch));
+    EmptyDispatch((hi - table) / sizeof(Dispatch), dispatch.size());
+}
 
 /**
  * Comparing MXCSR and FPCR
