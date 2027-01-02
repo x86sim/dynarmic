@@ -670,6 +670,42 @@ TEST_CASE("x86Sim: code that a block of the image looked at for its flags change
     }
 }
 
+// An image keeps no guest length of a block and takes it to reach 4 KB: of a longer one, a change behind that would be missed.
+TEST_CASE("x86Sim: a block longer than 4 KB is not saved", "[a64][x86sim]") {
+    static constexpr u32 kLong = 0x4000 / 4;
+    const std::string file = "x86sim_codegen_long." + std::to_string(getpid());
+    const std::array<u8, 16> uuid{};
+    for (const bool image : {true, false}) {
+        for (const u32 length : {1024, 1025, 1600}) {  // with the branch at its end
+            CAPTURE(image, length);
+            const auto program = [&](Phone& phone) {
+                phone.env.code.assign(2 * kLong, kSvc);
+                phone.env.code[0] = 0x14000001;  // b #4: a short block, so that there is one to save
+                std::fill_n(phone.env.code.begin() + kLong, length - 1, 0x91000400);  // add x0, x0, #1
+                phone.env.code[kLong + length - 1] = 0x14000001;
+                phone.Start();
+            };
+            const u64 lo = kCode, hi = kCode + 2 * kLong * 4, at = kCode + kLong * 4;
+            Phone builder, phone;
+            program(builder);
+            builder.jit->Pretranslate(kCode);
+            builder.jit->Pretranslate(at);
+            REQUIRE(A64::Jit::SavePersistentCache(*builder.shared, file, uuid.data(), 1, lo, hi) != 0);
+            program(phone);
+            CHECK(A64::Jit::LoadPersistentCache(*phone.shared, file, uuid.data(), 1, lo, hi, image) == (length == 1024 ? 2 : 1));
+            std::remove(file.c_str());
+            phone.jit->SetRegister(0, 0);
+            phone.Run(at);
+            REQUIRE(phone.jit->GetRegister(0) == length - 1);
+            phone.env.code[kLong + length - 2] += 1 << 10;
+            phone.jit->InvalidateCacheRange(at + (length - 2) * 4, 4);
+            phone.jit->SetRegister(0, 0);
+            phone.Run(at);
+            CHECK(phone.jit->GetRegister(0) == length);
+        }
+    }
+}
+
 TEST_CASE("x86Sim: a block that drops the tags of its addresses is in the image", "[a64][x86sim]") {
     // It called fallbacks that exist only where a process needed them, so it was left out, and every process made its own after eight
     // faults: 550 blocks of the Objective-C runtime in each process of a retail phone.

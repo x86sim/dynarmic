@@ -757,7 +757,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const LoopMap* ma
     const auto first_of_loop = enters_loop ? block_descriptors.find(IR::LocationDescriptor{descriptor.InLoop(descriptor.PC())}) : block_descriptors.end();
     const bool has_loop = !enters_loop || (first_of_loop != block_descriptors.end() && first_of_loop->second.persistable);
     // Track persistable blocks (no host calls; PC filter applied at save time).
-    if (!ctx.has_host_call && !ctx.IsSingleStep() && has_loop) {
+    // (an image keeps no guest length and takes a block to reach kCachedBlockReach bytes: a longer one is not saved)
+    if (!ctx.has_host_call && !ctx.IsSingleStep() && has_loop && end_location.PC() - descriptor.PC() <= kCachedBlockReach) {
         block_descriptors.find(descriptor).value().persistable = 1;
         bd.persistable = 1;
         if (far_pages.empty()) {
