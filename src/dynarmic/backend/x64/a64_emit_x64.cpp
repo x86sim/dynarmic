@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <sched.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <atomic>
 #include <cstdlib>
+#include <span>
 #include <string>
 #include <cstring>
 #include <tuple>
@@ -1738,6 +1740,12 @@ int OpenPublished(const std::string& aot_path, u64 hash, const u8* p, u64 len, F
         if (w < 0) {
             return -1;
         }
+        // (its room first: without it, what fill makes would stay in this process's memory)
+        if (posix_fallocate(w, 0, static_cast<off_t>(len)) != 0) {
+            close(w);
+            unlink(tmp.c_str());
+            return -1;
+        }
         fill();
         u64 done = 0;
         while (done < len) {
@@ -1765,6 +1773,30 @@ int OpenPublished(const std::string& aot_path, u64 hash, const u8* p, u64 len, F
 
 bool MapPublished(int fd, u64 at, u64 len) {
     return mmap(reinterpret_cast<void*>(at), len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0) != MAP_FAILED;
+}
+
+extern "C" const ElfW(Ehdr) __ehdr_start __attribute__((visibility("hidden")));  // (from the linker)
+
+// The linker's ID of the program or library that this is in, another one for other code. Empty: it was linked without
+std::span<const u8> BuildId() {
+    const u8* const base = reinterpret_cast<const u8*>(&__ehdr_start);
+    const std::span segments{reinterpret_cast<const ElfW(Phdr)*>(base + __ehdr_start.e_phoff), __ehdr_start.e_phnum};
+    const auto first = std::find_if(segments.begin(), segments.end(), [](const auto& s) { return s.p_type == PT_LOAD && s.p_offset == 0; });
+    for (const auto& s : segments) {
+        if (s.p_type != PT_NOTE || first == segments.end() || s.p_offset + s.p_filesz > first->p_filesz) {
+            continue;
+        }
+        for (const u8 *p = base + s.p_offset, *const end = p + s.p_filesz; p + sizeof(ElfW(Nhdr)) <= end;) {
+            const auto& note = *reinterpret_cast<const ElfW(Nhdr)*>(p);
+            const u8* const name = p + sizeof note;
+            const u8* const id = name + ((note.n_namesz + 3) & ~3u);
+            if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 && std::memcmp(name, "GNU", 4) == 0) {
+                return {id, note.n_descsz};
+            }
+            p = id + ((note.n_descsz + 3) & ~3u);
+        }
+    }
+    return {};
 }
 
 // The image's constants
@@ -2773,9 +2805,10 @@ void A64EmitX64::ClearCache() {
 
 // A process uses a few of the fallbacks (MakeFallback), nearly each on a page of its own: 8 pages. They are the same in every process
 // with the same addresses, so the first one makes all of them into a file, 5 MB, of which memory holds what is used. Each process makes
-// one of each kind, order and size first. These have all the addresses, and the code of this build: their hash is the file's name.
+// one of each kind, order and size first, with all the addresses in them. The hash of these and of the build's ID is the file's name.
 void A64EmitX64::ShareFallbacks(const std::string& aot_path) {
-    if (!SharesPrelude()) {
+    const auto build = BuildId();
+    if (!SharesPrelude() || build.empty() || !(personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {  // (with ASLR every process has its own addresses)
         return;
     }
     const u64 begin = reinterpret_cast<u64>(fallbacks_begin);
@@ -2794,7 +2827,7 @@ void A64EmitX64::ShareFallbacks(const std::string& aot_path) {
         }
     };
     code.EnableWriting();
-    u64 hash = HashWords(kHashStart, reinterpret_cast<const u8*>(&lo), sizeof lo);
+    u64 hash = HashWords(HashWords(kHashStart, build.data(), build.size()), reinterpret_cast<const u8*>(&lo), sizeof lo);
     for_each([&](u64 function, bool sample) {
         if (sample) {
             MakeFallback(function);
@@ -2805,7 +2838,18 @@ void A64EmitX64::ShareFallbacks(const std::string& aot_path) {
         for_each([&](u64 function, bool) { MakeFallback(function); });
     });
     if (fd >= 0) {
-        if (MapPublished(fd, lo, hi - lo)) {
+        // what is run from now on has to be what this process makes itself
+        void* const chk = mmap(nullptr, hi - lo, PROT_READ, MAP_PRIVATE, fd, 0);
+        bool same = chk != MAP_FAILED;
+        for_each([&](u64 function, bool sample) {
+            if (same && sample && function >= lo && function + FallbackMap::kBytes <= hi) {
+                same = std::memcmp(static_cast<const u8*>(chk) + (function - lo), reinterpret_cast<const void*>(function), FallbackMap::kBytes) == 0;
+            }
+        });
+        if (chk != MAP_FAILED) {
+            munmap(chk, hi - lo);
+        }
+        if (same && MapPublished(fd, lo, hi - lo)) {
             for (size_t i = (lo - begin + FallbackMap::kBytes - 1) / FallbackMap::kBytes; i < (hi - begin) / FallbackMap::kBytes; i++) {
                 fallbacks_made[i] = true;
             }
