@@ -506,7 +506,7 @@ bool A64EmitX64::EmitPairMove(A64EmitContext& ctx, IR::Inst* inst, bool read) {
 void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
     ctx.folded_adds.clear();
     static const bool enabled = [] { const char* e = std::getenv("X86SIM_A64_FOLD"); return !e || std::atoi(e) != 0; }();
-    if (!enabled || !FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || conf.check_halt_on_memory_access || conf.page_table) {
+    if (!enabled || !FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.drops_tags || conf.check_halt_on_memory_access || conf.page_table) {
         return;
     }
     ctx.folds_addresses = do_not_fastmem.empty();

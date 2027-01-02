@@ -322,6 +322,10 @@ void Jit::SetFastDispatchEntries(std::size_t n) {
     Backend::X64::SetFastDispatchEntries(n);
 }
 
+void Jit::SetTaggedCode(std::uint64_t lo, std::uint64_t hi) {
+    Backend::X64::SetTaggedCode(lo, hi);
+}
+
 void Jit::LockShared(SharedCode& shared) {
     shared.mutex().lock();
     shared.background.mutex.lock();

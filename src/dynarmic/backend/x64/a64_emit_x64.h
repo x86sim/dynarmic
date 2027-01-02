@@ -33,6 +33,9 @@
 
 namespace Dynarmic::Backend::X64 {
 
+/// A64::Jit::SetTaggedCode
+void SetTaggedCode(u64 lo, u64 hi);
+
 // x86Sim RAM 3: see A64::UserConfig::fastmem_unchecked
 inline bool FastmemUnchecked(const A64::UserConfig& conf) {
     return conf.fastmem_unchecked && conf.fastmem_pointer && *conf.fastmem_pointer == 0 && !conf.silently_mirror_fastmem
@@ -61,8 +64,8 @@ struct A64EmitContext final : public EmitContext {
     const A64::UserConfig& conf;
     /// x86Sim: set when the block emits a HostCall (CallSVC, etc.); those blocks are not persisted.
     bool has_host_call = false;
-    /// x86Sim RAM 3: unchecked fastmem, but this block's accesses faulted often: emit the inline check here.
-    bool checked_memory = false;
+    /// x86Sim RAM 3: unchecked fastmem, but this block's accesses faulted often: their addresses lose the top byte first.
+    bool drops_tags = false;
     /// Two loads or stores of registers side by side in the JitState, done as one move of 16 bytes at the first of them
     /// (A64EmitX64::FindPairMoves). low: the guest register of the lower number, swapped: it is at the higher address
     struct PairMove {
@@ -495,7 +498,7 @@ protected:
     // shrinking ~1.5M-entry bucket storage from ~224 MB (56 B/entry) to ~128 MB (32 B/entry).
     FastmemTable fastmem_patch_info;
     // x86Sim RAM 3 (under the fastmem callback's lock): fastmem faults; fault rip -> count; blocks retranslated with
-    // the inline address check after one of their sites faulted kCheckAfterFaults times (unchecked fastmem only).
+    // code that drops the tags of addresses, after one of their sites faulted kCheckAfterFaults times (unchecked fastmem only).
     u64 fastmem_faults = 0;
     std::map<u64, u64> fault_sites;
     tsl::robin_set<u64> checked_blocks;

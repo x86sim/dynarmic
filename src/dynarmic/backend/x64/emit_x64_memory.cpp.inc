@@ -573,8 +573,8 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const auto tmp = OwnReservation(ctx) ? std::nullopt : std::optional{ctx.reg_alloc.ScratchGpr()};
     const Xbyak::Reg32 status = tmp ? ctx.reg_alloc.ScratchGpr().cvt32() : eax;  // (eax: the unlock below needs it)
-    // For the check of the address, which is only on one of the ways through this code: no register can be taken there
-    const auto address_tmp = !tmp && ctx.checked_memory ? std::optional{ctx.reg_alloc.ScratchGpr()} : tmp;
+    // For the address without its tag, which is only on one of the ways through this code: no register can be taken there
+    const auto address_tmp = !tmp && ctx.drops_tags ? std::optional{ctx.reg_alloc.ScratchGpr()} : tmp;
 
     const bool versions = ExclusiveVersions(ctx);
     const Xbyak::Reg64 version_ptr = !versions || bitsize == 128 ? rbx : ctx.reg_alloc.ScratchGpr();
