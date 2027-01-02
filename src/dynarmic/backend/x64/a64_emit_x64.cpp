@@ -1260,7 +1260,7 @@ constexpr char kPersistMagic[8] = {'A', '6', '4', 'J', 'C', '0', '6', '\0'};
 constexpr char kChunkMagic[8] = {'A', '6', '4', 'C', 'K', '0', '1', '\0'};
 constexpr u64 kWholeSlab = ~0ull;
 
-// The .idx beside a .map (PublishStaticIndex). Also part of both files' name: builds with the same layout share a name,
+// The .idx beside a .map (WriteSharedImage). Also part of both files' name: builds with the same layout share a name,
 // and an index in another format would be refused by every process and never replaced.
 constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '4'};
 struct PersistHeader {
@@ -1334,6 +1334,20 @@ std::vector<u64> A64EmitX64::UsedImageDescriptors(u64 lo, u64 hi) {
         if (pc >= lo && pc < hi && !A64::LocationDescriptor{IR::LocationDescriptor{d}}.LoopHead()) v.push_back(d);
     }
     return v;
+}
+
+std::array<u64, static_cast<size_t>(A64EmitX64::RelocKind::Count)> A64EmitX64::RelocBases() const {
+    std::array<u64, static_cast<size_t>(RelocKind::Count)> bases{};
+    const auto set = [&](RelocKind kind, auto at) { bases[static_cast<size_t>(kind)] = reinterpret_cast<u64>(at); };
+    set(RelocKind::CodeBegin, code.GetCodeBegin());
+    set(RelocKind::ReturnFromRun, code.GetReturnFromRunCodeAddress());
+    set(RelocKind::ForceReturn, code.GetForceReturnFromRunCodeAddress());
+    set(RelocKind::TermFastDispatch, terminal_handler_fast_dispatch_hint);
+    set(RelocKind::TermPopRSB, terminal_handler_pop_rsb_hint);
+    set(RelocKind::ObjcHitCounter, conf.inline_objc_hit_counter);
+    set(RelocKind::ObjcMissCounter, conf.inline_objc_miss_counter);
+    set(RelocKind::CallbackThis, conf.callbacks);
+    return bases;
 }
 
 size_t A64EmitX64::SavePersistentCache(const std::string& path, const u8 cache_uuid[16], u64 build_id,
@@ -1571,21 +1585,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     hdr.build_id = build_id;
     hdr.code_size = code_size;
     hdr.prelude_size = begin_u - alloc_u;
-    hdr.old_bases[static_cast<size_t>(RelocKind::CodeBegin)] = begin_u;
-    hdr.old_bases[static_cast<size_t>(RelocKind::ReturnFromRun)] =
-        reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress());
-    hdr.old_bases[static_cast<size_t>(RelocKind::ForceReturn)] =
-        reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
-    hdr.old_bases[static_cast<size_t>(RelocKind::TermFastDispatch)] =
-        reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
-    hdr.old_bases[static_cast<size_t>(RelocKind::TermPopRSB)] =
-        reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
-    hdr.old_bases[static_cast<size_t>(RelocKind::ObjcHitCounter)] =
-        reinterpret_cast<u64>(conf.inline_objc_hit_counter);
-    hdr.old_bases[static_cast<size_t>(RelocKind::ObjcMissCounter)] =
-        reinterpret_cast<u64>(conf.inline_objc_miss_counter);
-    hdr.old_bases[static_cast<size_t>(RelocKind::CallbackThis)] =
-        reinterpret_cast<u64>(conf.callbacks);
+    std::ranges::copy(RelocBases(), hdr.old_bases);
     // Emitted blocks RIP-load FP/vector immediates from BlockOfCode's ConstantPool (prelude).
     // A warm process only populates pool slots touched by GenRunCode; Emit slots stay zero and
     // movi-derived stores (e.g. dyld hash-table mask=1) write 0 → classic warm MAPERR.
@@ -2011,22 +2011,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
 
     const long data_off = std::ftell(f);
 
-    u64 new_bases[static_cast<size_t>(RelocKind::Count)]{};
-    new_bases[static_cast<size_t>(RelocKind::CodeBegin)] = reinterpret_cast<u64>(begin);
-    new_bases[static_cast<size_t>(RelocKind::ReturnFromRun)] =
-        reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress());
-    new_bases[static_cast<size_t>(RelocKind::ForceReturn)] =
-        reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
-    new_bases[static_cast<size_t>(RelocKind::TermFastDispatch)] =
-        reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
-    new_bases[static_cast<size_t>(RelocKind::TermPopRSB)] =
-        reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
-    new_bases[static_cast<size_t>(RelocKind::ObjcHitCounter)] =
-        reinterpret_cast<u64>(conf.inline_objc_hit_counter);
-    new_bases[static_cast<size_t>(RelocKind::ObjcMissCounter)] =
-        reinterpret_cast<u64>(conf.inline_objc_miss_counter);
-    new_bases[static_cast<size_t>(RelocKind::CallbackThis)] =
-        reinterpret_cast<u64>(conf.callbacks);
+    const auto new_bases = RelocBases();
 
     // Refuse kinds we cannot relocate (old base was set, new base is null, or vice versa for counters/callback).
     for (size_t k = 0; k < static_cast<size_t>(RelocKind::Count); k++) {
@@ -2085,8 +2070,12 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         // x86Sim (#447): only a process that may write takes it. The .idx is published after the .map and neither changes
         // once published, so with the .idx there a process maps both without the lock (one process stalled under it, in
         // swap for minutes, held up every process starting with this layout, on every phone).
-        if (access((map_path + ".idx").c_str(), F_OK) != 0) {
+        const auto indexed = [&] { return access((map_path + ".idx").c_str(), F_OK) == 0; };
+        if (!indexed()) {
             lock();
+        }
+        if (!indexed() && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {  // (with ASLR every process has its own layout)
+            WriteSharedImage(fileno(f), map_path, cache_lo, cache_hi);
         }
         const int mfd = open(map_path.c_str(), O_RDONLY | O_CLOEXEC);
         struct stat mst {};
@@ -2142,7 +2131,6 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         }
         std::fseek(f, data_off, SEEK_SET);
     }
-    lock();  // the full parse may publish the .map and .idx
 
     // one fread per section (it was three per block entry: ~4M calls per process)
     std::vector<std::tuple<u64, u64, u64>> entries;
@@ -2238,7 +2226,6 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     const u64 new_begin = reinterpret_cast<u64>(begin);
     fastmem_patch_info.clear();
     size_t fm_bound = 0;
-    size_t fm_outside = 0;  // sites not in the static table (the .idx alone is then incomplete)
     for (const auto& fm : fm_entries) {
         if (fm.fault_off < 0 || static_cast<u64>(fm.fault_off) >= hdr.code_size) {
             continue;
@@ -2264,7 +2251,6 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             static_fm.push_back({static_cast<u32>(fm.fault_off), static_cast<u16>(delta), static_cast<u16>(ci)});
         } else {
             fastmem_patch_info.emplace(fault, FastmemPatchInfo{resume, callback});
-            fm_outside++;
         }
         fm_bound++;
         if (!FastmemUnchecked(conf)) {  // every access has a check of its address, and calls the fallback itself
@@ -2422,78 +2408,16 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         std::fprintf(stderr, "a64jitcache: %zu link sites, %zu target blocks linked, %s\n", links.size(),
                      linked, mapped ? "mapped" : "copied");
     }
-    // First process with this layout: write the relocated, linked code for the next ones (ASLR off only; with ASLR
-    // every process has its own layout), then map it over our private copy so this process shares it too.
-    if (!mapped && !map_path.empty() && (personality(0xffffffff) & ADDR_NO_RANDOMIZE) && end_u64 > floor_u) {
-        const std::string tmp = UniqueTmpPath(map_path);
-        const int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (wfd >= 0) {
-            const u64 len = end_u64 - floor_u;
-            u64 done = (begin_u64 & ~(page - 1)) - floor_u;  // nothing of the image lies before it
-            const bool ok = lseek(wfd, static_cast<off_t>(done), SEEK_SET) >= 0;
-            // x86Sim Speed 19: all-zero 64 KB pieces (slot headroom, ~40% of the image) become holes: a sparse file
-            // that reads back the same. What lies between them is written up to the file's next 2 MB at a time, which
-            // the page cache takes as pages as large.
-            constexpr u64 kPiece = 64 * 1024;
-            static const u8 kZero[kPiece] = {};
-            bool tail_hole = false;
-            const auto hole = [&](const u8* at, u64 size) { return size == kPiece && std::memcmp(at, kZero, kPiece) == 0; };
-            while (ok && done < len) {
-                u64 want = std::min(kPiece - done % kPiece, len - done);
-                const u8* src = reinterpret_cast<const u8*>(floor_u) + done;
-                if (hole(src, want)) {
-                    if (lseek(wfd, static_cast<off_t>(kPiece), SEEK_CUR) < 0) {
-                        break;
-                    }
-                    done += kPiece;
-                    tail_hole = true;
-                    continue;
-                }
-                for (u64 more; (done + want) % kHugePage != 0 && (more = std::min(kPiece, len - done - want)) != 0 && !hole(src + want, more);) {
-                    want += more;
-                }
-                const ssize_t n = write(wfd, src, want);
-                if (n <= 0) {
-                    break;
-                }
-                done += static_cast<u64>(n);
-                tail_hole = false;
-            }
-            if (done == len && tail_hole && ftruncate(wfd, static_cast<off_t>(len)) != 0) {
-                done = 0;
-            }
-            close(wfd);
-            // link, not rename: when processes with this layout start together, the first file stays and every one
-            // maps it (a rename would leave the earlier ones on a deleted copy). The contents are identical.
-            const bool published = done == len && (link(tmp.c_str(), map_path.c_str()) == 0 || errno == EEXIST);
-            unlink(tmp.c_str());
-            if (published) {
-                const int mfd = open(map_path.c_str(), O_RDONLY | O_CLOEXEC);
-                struct stat mst {};
-                bool same = mfd >= 0 && end_ceil > ceil_u && fstat(mfd, &mst) == 0 && static_cast<u64>(mst.st_size) == len;
-                if (same) {
-                    // another process's file: it must hold exactly our bytes (the layout hash should guarantee it)
-                    void* chk = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, mfd, 0);
-                    same = chk != MAP_FAILED && std::memcmp(static_cast<const u8*>(chk) + (begin_u64 - floor_u), begin, hdr.code_size) == 0;
-                    if (chk != MAP_FAILED) {
-                        munmap(chk, len);
-                    }
-                    if (!same) {
-                        std::fprintf(stderr, "a64jitcache: %s differs from this process's relocated code; not mapped\n", map_path.c_str());
-                    }
-                }
-                if (same) {
-                    // identical bytes: swapping the private pages for the file's is invisible to the code
-                    MapImageRange(map_path, mfd, ceil_u, end_ceil, static_cast<off_t>(ceil_u - floor_u));
-                }
-                if (mfd >= 0) {
-                    close(mfd);
-                }
-            }
-        }
-    }
     if (lazy) {
-        PublishStaticIndex(map_path + ".idx", std::move(static_fm), std::move(static_cbs), fm_outside == 0);
+        static_image.dead.assign((static_image.n_blocks + 63) / 64, 0);
+        static_image.active = true;
+        own_groups = BuildStaticGroups();
+        static_groups = own_groups.data();
+        static_image.BuildPages();
+        static_fm_own = std::move(static_fm);
+        static_cbs_own = std::move(static_cbs);
+        fastmem_patch_info.SetStatic(new_begin, static_fm_own.data(), static_fm_own.size(), static_cbs_own);
+        malloc_trim(0);
     }
     ClearFastDispatchTable();
     if (!map_path.empty()) {
@@ -2502,123 +2426,218 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     return loaded;
 }
 
-namespace {
-struct IndexHeader {
+struct A64EmitX64::IndexHeader {
     char magic[8];
     u64 n_blocks, n_links, n_fm, n_cbs;
     u64 complete;  // Speed 10: every fastmem site is in the static table (MapStaticIndex may skip the image parse)
     u64 first_page, n_pages;  // StaticImage::pages (n_pages + 1 of them, or none)
+    // where each table starts
+    size_t Cbs() const { return sizeof *this; }
+    size_t Blocks() const { return Cbs() + n_cbs * 8; }
+    size_t Links() const { return Blocks() + n_blocks * sizeof(StaticImage::Block); }
+    size_t Fastmem() const { return Links() + n_links * sizeof(StaticImage::Link); }
+    size_t Groups() const { return Fastmem() + n_fm * sizeof(FastmemTable::StaticEntry); }
+    size_t Pages() const { return Groups() + (n_blocks + kStaticGroup - 1) / kStaticGroup * sizeof(StaticGroup); }
     size_t PagesSize() const { return n_pages ? (n_pages + 1) * sizeof(u32) : 0; }
 };
-}  // namespace
 
-// Speed 7: the first process with a layout writes the static arrays to <map>.idx (published with link(), like the
-// .map); every process maps the file shared and drops its private arrays when the contents match.
-void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete) {
-    static_image.dead.assign((static_image.n_blocks + 63) / 64, 0);
-    static_image.active = true;
-    const u8* begin = static_image.code_begin;
-    own_groups = BuildStaticGroups();
-    static_groups = own_groups.data();
-    static_image.BuildPages();
+// Speed 7: the first process with a layout writes the image's code, relocated and linked for it (.map), and the tables of its blocks,
+// links and fastmem sites (.idx), both published with link(); every process with the layout maps them. Written a piece at a time:
+// with the code and the tables in private memory first, this took 4 GB for an image of 1.7.
+bool A64EmitX64::WriteSharedImage(int image, const std::string& map_path, u64 cache_lo, u64 cache_hi) {
+    struct stat st {};
+    void* const file = fstat(image, &st) == 0 ? mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, image, 0) : MAP_FAILED;
+    if (file == MAP_FAILED) {
+        return false;
+    }
+    SCOPE_EXIT {
+        munmap(file, static_cast<size_t>(st.st_size));
+        static_image.Reset();
+        static_groups = nullptr;
+    };
+    struct Reloc {
+        u32 off, kind;
+    };
+    const auto& hdr = *static_cast<const PersistHeader*>(file);
+    const std::span blocks{reinterpret_cast<const std::array<u64, 3>*>(&hdr + 1), hdr.n_blocks};
+    const std::span relocs{reinterpret_cast<const Reloc*>(blocks.data() + blocks.size()), hdr.n_relocs};
+    const std::span sites{reinterpret_cast<const FastmemPersist*>(relocs.data() + relocs.size()), hdr.n_fastmem};
+    const std::span links{reinterpret_cast<const StaticImage::Link*>(sites.data() + sites.size()), hdr.n_links};
+    const u8* const saved = reinterpret_cast<const u8*>(links.data() + links.size());
+    if (static_cast<u64>(st.st_size) < static_cast<u64>(saved - static_cast<const u8*>(file)) + hdr.code_size) {
+        return false;
+    }
+
+    const std::string idx_path = map_path + ".idx", map_tmp = UniqueTmpPath(map_path), idx_tmp = UniqueTmpPath(idx_path);
+    const int map_fd = open(map_tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    const int idx_fd = open(idx_tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    SCOPE_EXIT {
+        for (const auto& [fd, tmp] : {std::pair{map_fd, &map_tmp}, std::pair{idx_fd, &idx_tmp}}) {
+            if (fd >= 0) {
+                close(fd);
+                unlink(tmp->c_str());
+            }
+        }
+    };
+    bool ok = map_fd >= 0 && idx_fd >= 0;
+    const auto put = [&ok](int fd, const void* from, size_t size, u64 at) {
+        for (const u8* p = static_cast<const u8*>(from); ok && size;) {
+            const ssize_t n = pwrite(fd, p, size, static_cast<off_t>(at));
+            ok = n > 0;
+            if (ok) {
+                p += n;
+                size -= static_cast<size_t>(n);
+                at += static_cast<u64>(n);
+            }
+        }
+    };
+
+    u8* const begin = const_cast<u8*>(static_cast<const u8*>(code.GetCodeBegin()));
     IndexHeader h{};
     std::memcpy(h.magic, kIndexMagic, 8);
-    h.n_blocks = static_image.n_blocks;
-    h.n_links = static_image.n_links;
+    h.complete = 1;
+    std::vector<u64> cbs;
+    std::vector<FastmemTable::StaticEntry> fm;
+    fm.reserve(sites.size());
+    for (const auto& s : sites) {
+        if (s.fault_off < 0 || static_cast<u64>(s.fault_off) >= hdr.code_size) {
+            continue;
+        }
+        const auto key = std::make_tuple((s.ordered & 1) != 0, static_cast<size_t>(s.bitsize), static_cast<int>(s.vaddr_idx), static_cast<int>(s.value_idx));
+        void (*const fn)() = s.kind > 2 ? nullptr : (s.kind == 0 ? read_fallbacks : s.kind == 1 ? write_fallbacks : exclusive_write_fallbacks)[key];
+        if (!fn) {
+            continue;
+        }
+        const s64 delta = s.resume_off - s.fault_off;
+        if (delta < 0 || delta > 0xFFFF || s.fault_off > 0xFFFFFFFF) {
+            return false;  // (no room for it in a StaticEntry)
+        }
+        const u64 callback = reinterpret_cast<u64>(fn) | (s.ordered & 2 ? kInLoop : 0);
+        const auto ci = std::find(cbs.begin(), cbs.end(), callback) - cbs.begin();
+        if (static_cast<size_t>(ci) == cbs.size()) {
+            cbs.push_back(callback);
+        }
+        fm.push_back({static_cast<u32>(s.fault_off), static_cast<u16>(delta), static_cast<u16>(ci)});
+    }
+    std::sort(fm.begin(), fm.end(), [](const auto& a, const auto& b) { return a.off < b.off; });
     h.n_fm = fm.size();
     h.n_cbs = cbs.size();
-    h.complete = complete;
+
+    std::vector<StaticImage::Block> sb;
+    sb.reserve(blocks.size());
+    for (const auto& [desc, off, size] : blocks) {
+        const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{desc}}.PC();
+        if (pc >= cache_lo && pc < cache_hi && off + size <= hdr.code_size) {
+            sb.push_back({desc, static_cast<u32>(off), static_cast<u32>(size)});
+        }
+    }
+    std::sort(sb.begin(), sb.end(), [](const auto& a, const auto& b) { return a.desc != b.desc ? StaticImage::BlockLess(a, b) : a.off < b.off; });
+    sb.erase(std::unique(sb.begin(), sb.end(), [](const auto& a, const auto& b) { return a.desc == b.desc; }), sb.end());
+    h.n_blocks = sb.size();
+    const auto usable = [&](const StaticImage::Link& l) {
+        return (l.Kind() == PatchInformation::REL32 || l.Kind() == PatchInformation::JOINED || l.Kind() == PatchInformation::FLAGS_PAGE) && static_cast<u64>(l.site_off) + 4 <= hdr.code_size;
+    };
+    h.n_links = static_cast<u64>(std::ranges::count_if(links, usable));
+    put(idx_fd, cbs.data(), cbs.size() * 8, h.Cbs());
+    put(idx_fd, fm.data(), fm.size() * sizeof fm[0], h.Fastmem());
+    decltype(fm){}.swap(fm);
+    put(idx_fd, sb.data(), sb.size() * sizeof sb[0], h.Blocks());
+    decltype(sb){}.swap(sb);
+    // from here on the blocks are read from the file
+    void* const m = ok ? mmap(nullptr, h.Links(), PROT_READ, MAP_SHARED, idx_fd, 0) : MAP_FAILED;
+    if (m == MAP_FAILED) {
+        return false;
+    }
+    static_image.Reset();
+    static_image.map = m;
+    static_image.map_len = h.Links();
+    static_image.blocks = reinterpret_cast<const StaticImage::Block*>(static_cast<const u8*>(m) + h.Blocks());
+    static_image.n_blocks = h.n_blocks;
+    static_image.BuildPages();
     h.first_page = static_image.first_page;
     h.n_pages = static_image.n_pages;
-    const size_t o_cbs = sizeof h, o_blocks = o_cbs + cbs.size() * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
-                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_groups = o_fm + fm.size() * sizeof(FastmemTable::StaticEntry),
-                 o_pages = o_groups + own_groups.size() * sizeof(StaticGroup), len = o_pages + h.PagesSize();
-    const auto same = [&](const u8* m) {
-        return std::memcmp(m, &h, sizeof h) == 0 && std::memcmp(m + o_cbs, cbs.data(), cbs.size() * 8) == 0 &&
-               std::memcmp(m + o_blocks, static_image.blocks, h.n_blocks * sizeof(StaticImage::Block)) == 0 &&
-               std::memcmp(m + o_links, static_image.links, h.n_links * sizeof(StaticImage::Link)) == 0 &&
-               std::memcmp(m + o_fm, fm.data(), fm.size() * sizeof(FastmemTable::StaticEntry)) == 0 &&
-               std::memcmp(m + o_groups, own_groups.data(), own_groups.size() * sizeof(StaticGroup)) == 0 &&
-               std::memcmp(m + o_pages, static_image.pages, h.PagesSize()) == 0;
-    };
-    int fd = open(idx_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0 && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {
-        const std::string tmp = UniqueTmpPath(idx_path);
-        const int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (wfd >= 0) {
-            if (FILE* w = fdopen(wfd, "wb")) {
-                bool ok = std::fwrite(&h, sizeof h, 1, w) == 1;
-                ok = ok && std::fwrite(cbs.data(), 8, cbs.size(), w) == cbs.size();
-                ok = ok && std::fwrite(static_image.blocks, sizeof(StaticImage::Block), h.n_blocks, w) == h.n_blocks;
-                ok = ok && std::fwrite(static_image.links, sizeof(StaticImage::Link), h.n_links, w) == h.n_links;
-                ok = ok && std::fwrite(fm.data(), sizeof(FastmemTable::StaticEntry), fm.size(), w) == fm.size();
-                ok = ok && std::fwrite(own_groups.data(), sizeof(StaticGroup), own_groups.size(), w) == own_groups.size();
-                ok = ok && std::fwrite(static_image.pages, 1, h.PagesSize(), w) == h.PagesSize();
-                const bool flushed = std::fflush(w) == 0;
-                const bool closed = std::fclose(w) == 0;
-                if (ok && flushed && closed) {
-                    (void)link(tmp.c_str(), idx_path.c_str());
-                }
-            } else {
-                close(wfd);
+    const auto groups = BuildStaticGroups();
+    put(idx_fd, groups.data(), groups.size() * sizeof groups[0], h.Groups());
+    put(idx_fd, static_image.pages, h.PagesSize(), h.Pages());
+
+    std::vector<StaticImage::Link> sl;
+    sl.reserve(h.n_links);
+    std::ranges::copy_if(links, std::back_inserter(sl), usable);
+    std::sort(sl.begin(), sl.end(), [](const auto& a, const auto& b) { return a.target != b.target ? a.target < b.target : a.site_off < b.site_off; });
+    put(idx_fd, sl.data(), sl.size() * sizeof sl[0], h.Links());
+    // Now the links within the image, each with the offset of its target's code. Links are sorted by target, blocks by (PC, descriptor):
+    // for the unflagged targets these orders agree, and an exact match is the first block at that PC. Walk them together once. The
+    // high bits can reorder flagged targets, so look those up.
+    size_t next = 0;
+    std::erase_if(sl, [&](StaticImage::Link& l) {
+        size_t t;
+        if (l.target == StaticImage::Pc(l.target)) {
+            while (next < h.n_blocks && StaticImage::Pc(static_image.blocks[next].desc) < l.target) {
+                ++next;
             }
-            unlink(tmp.c_str());
+            t = next;
+        } else {
+            t = static_image.Index(l.target);
         }
-        fd = open(idx_path.c_str(), O_RDONLY | O_CLOEXEC);
-    }
-    struct stat st {};
-    void* m = MAP_FAILED;
-    if (fd >= 0 && fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) == len) {
-        m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
-        ImageDontDump(m, len);
-        if (m != MAP_FAILED && !same(static_cast<const u8*>(m))) {
-            const u8* mm = static_cast<const u8*>(m);
-            std::fprintf(stderr, "a64jitcache: %s differs from this process's index (hdr %d cbs %d blocks %d links %d fm %d); not mapped\n", idx_path.c_str(),
-                         std::memcmp(mm, &h, sizeof h) != 0, std::memcmp(mm + o_cbs, cbs.data(), cbs.size() * 8) != 0,
-                         std::memcmp(mm + o_blocks, static_image.blocks, h.n_blocks * sizeof(StaticImage::Block)) != 0,
-                         std::memcmp(mm + o_links, static_image.links, h.n_links * sizeof(StaticImage::Link)) != 0,
-                         std::memcmp(mm + o_fm, fm.data(), fm.size() * sizeof(FastmemTable::StaticEntry)) != 0);
-            if (const char* d = std::getenv("X86SIM_A64_IDX_DUMP")) {
-                if (FILE* w = std::fopen((std::string(d) + "/idx." + std::to_string(getpid())).c_str(), "wb")) {
-                    std::fwrite(&h, sizeof h, 1, w);
-                    std::fwrite(cbs.data(), 8, cbs.size(), w);
-                    std::fwrite(static_image.blocks, sizeof(StaticImage::Block), h.n_blocks, w);
-                    std::fwrite(static_image.links, sizeof(StaticImage::Link), h.n_links, w);
-                    std::fwrite(fm.data(), sizeof(FastmemTable::StaticEntry), fm.size(), w);
-                    std::fclose(w);
-                }
+        if (l.Kind() != PatchInformation::REL32 || t >= h.n_blocks || static_image.blocks[t].desc != l.target) {
+            return true;
+        }
+        l.target = static_image.blocks[t].off;
+        return false;
+    });
+
+    // The code, in its place in the code cache but only a window of it at a time
+    constexpr u64 kWindow = 32 * kHugePage;
+    constexpr u64 kPiece = 64 * 1024;
+    static const u8 kZero[kPiece] = {};
+    const auto new_bases = RelocBases();
+    const u64 begin_u = reinterpret_cast<u64>(begin), end_u = begin_u + hdr.code_size, floor_u = begin_u & ~(kHugePage - 1);
+    code.EnableWriting();
+    for (u64 lo = begin_u, hi; ok && lo < end_u; lo = hi) {
+        hi = std::min((lo & ~(kWindow - 1)) + kWindow, end_u);
+        std::memcpy(reinterpret_cast<u8*>(lo), saved + (lo - begin_u), hi - lo);
+        for (const auto& r : relocs) {
+            const u64 at = begin_u + r.off;
+            ok = ok && r.kind < new_bases.size() && at + 8 <= end_u;
+            if (!ok || at + 8 <= lo || at >= hi) {
+                continue;
             }
-            munmap(m, len);
-            m = MAP_FAILED;
+            u64 value;  // (it may reach into the next window)
+            std::memcpy(&value, saved + r.off, 8);
+            value += new_bases[r.kind] - hdr.old_bases[r.kind];
+            const u64 from = std::max(at, lo), to = std::min(at + 8, hi);
+            std::memcpy(reinterpret_cast<u8*>(from), reinterpret_cast<const u8*>(&value) + (from - at), to - from);
+        }
+        for (const auto& l : sl) {
+            if (begin_u + l.site_off >= lo && begin_u + l.site_off < hi) {
+                WriteRel32(begin + l.site_off, begin + l.target, l.Stub());
+            }
+        }
+        // x86Sim Speed 19: all-zero 64 KB pieces (slot headroom, ~40% of the image) become holes: a sparse file that reads back the
+        // same. What lies between them is written up to the file's next 2 MB at a time, which the page cache takes as pages as large.
+        const auto piece = [&](u64 at) { return std::min(kPiece - at % kPiece, hi - at); };
+        const auto hole = [&](u64 at) { return std::memcmp(reinterpret_cast<const u8*>(at), kZero, piece(at)) == 0; };
+        for (u64 at = lo, to; ok && at < hi; at = to) {
+            to = at + piece(at);
+            if (hole(at)) {
+                continue;
+            }
+            while (to < hi && to % kHugePage != 0 && !hole(to)) {
+                to += piece(to);
+            }
+            put(map_fd, reinterpret_cast<const u8*>(at), to - at, at - floor_u);
+        }
+        // (the first page has the end of the prelude in it)
+        const u64 drop_lo = (lo + 4095) & ~u64(4095), drop_hi = hi & ~u64(4095);
+        if (drop_hi > drop_lo) {
+            madvise(reinterpret_cast<void*>(drop_lo), drop_hi - drop_lo, MADV_DONTNEED);
         }
     }
-    if (fd >= 0) {
-        close(fd);
-    }
-    if (m != MAP_FAILED) {
-        const u8* mb = static_cast<const u8*>(m);
-        static_image.map = m;
-        static_image.map_len = len;
-        static_image.blocks = reinterpret_cast<const StaticImage::Block*>(mb + o_blocks);
-        static_image.links = reinterpret_cast<const StaticImage::Link*>(mb + o_links);
-        // (x = {} keeps the capacity)
-        std::vector<StaticImage::Block>().swap(static_image.own_blocks);
-        std::vector<StaticImage::Link>().swap(static_image.own_links);
-        std::vector<FastmemTable::StaticEntry>().swap(static_fm_own);
-        std::vector<u64>().swap(static_cbs_own);
-        static_groups = reinterpret_cast<const StaticGroup*>(mb + o_groups);
-        std::vector<StaticGroup>().swap(own_groups);
-        if (static_image.pages) {
-            static_image.pages = reinterpret_cast<const u32*>(mb + o_pages);
-            std::vector<u32>().swap(static_image.own_pages);
-        }
-        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), fm.size(), {reinterpret_cast<const u64*>(mb + o_cbs), cbs.size()});
-    } else {
-        static_fm_own = std::move(fm);
-        static_cbs_own = std::move(cbs);
-        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), static_fm_own.data(), static_fm_own.size(), static_cbs_own);
-    }
-    malloc_trim(0);
+    code.DisableWriting();
+    put(idx_fd, &h, sizeof h, 0);
+    // link, not rename: the first file stays, and every process maps it. The index last: with it there, both are complete.
+    return ok && ftruncate(map_fd, static_cast<off_t>(end_u - floor_u)) == 0 && (link(map_tmp.c_str(), map_path.c_str()) == 0 || errno == EEXIST) &&
+           (link(idx_tmp.c_str(), idx_path.c_str()) == 0 || errno == EEXIST);
 }
 
 // Speed 10: adopt a published, complete .idx without the image parse (see LoadPersistentCache). The file was written
@@ -2632,9 +2651,7 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     IndexHeader h{};
     bool ok = fstat(fd, &st) == 0 && pread(fd, &h, sizeof h, 0) == static_cast<ssize_t>(sizeof h) &&
               std::memcmp(h.magic, kIndexMagic, 8) == 0 && h.complete == 1;
-    const size_t o_cbs = sizeof h, o_blocks = o_cbs + h.n_cbs * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
-                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_groups = o_fm + h.n_fm * sizeof(FastmemTable::StaticEntry),
-                 o_pages = o_groups + (h.n_blocks + kStaticGroup - 1) / kStaticGroup * sizeof(StaticGroup), len = o_pages + h.PagesSize();
+    const size_t len = h.Pages() + h.PagesSize();
     ok = ok && static_cast<size_t>(st.st_size) == len;
     void* m = ok ? mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
@@ -2644,20 +2661,20 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     ImageDontDump(m, len);
     const u8* mb = static_cast<const u8*>(m);
     static_image.Reset();
-    static_groups = reinterpret_cast<const StaticGroup*>(mb + o_groups);
+    static_groups = reinterpret_cast<const StaticGroup*>(mb + h.Groups());
     static_image.code_begin = begin;
     static_image.map = m;
     static_image.map_len = len;
-    static_image.blocks = reinterpret_cast<const StaticImage::Block*>(mb + o_blocks);
+    static_image.blocks = reinterpret_cast<const StaticImage::Block*>(mb + h.Blocks());
     static_image.n_blocks = h.n_blocks;
-    static_image.pages = h.n_pages ? reinterpret_cast<const u32*>(mb + o_pages) : nullptr;
+    static_image.pages = h.n_pages ? reinterpret_cast<const u32*>(mb + h.Pages()) : nullptr;
     static_image.first_page = h.first_page;
     static_image.n_pages = h.n_pages;
-    static_image.links = reinterpret_cast<const StaticImage::Link*>(mb + o_links);
+    static_image.links = reinterpret_cast<const StaticImage::Link*>(mb + h.Links());
     static_image.n_links = h.n_links;
     static_image.dead.assign((h.n_blocks + 63) / 64, 0);
     static_image.active = true;
-    const std::span cbs{reinterpret_cast<const u64*>(mb + o_cbs), static_cast<size_t>(h.n_cbs)};
+    const std::span cbs{reinterpret_cast<const u64*>(mb + h.Cbs()), static_cast<size_t>(h.n_cbs)};
     if (!FastmemUnchecked(conf)) {  // as in LoadPersistentCache
         code.EnableWriting();
         for (const u64 callback : cbs) {
@@ -2665,7 +2682,7 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
         }
         code.DisableWriting();
     }
-    fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), h.n_fm, cbs);
+    fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + h.Fastmem()), h.n_fm, cbs);
     return true;
 }
 
