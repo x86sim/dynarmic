@@ -48,6 +48,7 @@ void A64MergeInterpretBlocksPass(IR::Block& block, A64::UserCallbacks* cb) {
     term->num_instructions = num_instructions;
     block.ReplaceTerminal(terminal);
     block.CycleCount() += num_instructions - 1;
+    block.SetEndLocation(location.AdvancePC(static_cast<int>(num_instructions * 4)));
 }
 
 }  // namespace Dynarmic::Optimization
