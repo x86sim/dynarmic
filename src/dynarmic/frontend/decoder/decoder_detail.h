@@ -153,14 +153,16 @@ struct detail {
      * See also: GetMaskAndExpect and GetArgInfo for format of bitstring.
      */
     template<auto bitstring, auto fn>
-    static auto GetMatcher(const char* const name) {
+    static constexpr auto GetMatcher(const char* const name) {
         using FnT = decltype(fn);
         constexpr size_t args_count = mcl::parameter_count_v<FnT>;
 
-        constexpr auto mask = std::get<0>(GetMaskAndExpect(bitstring));
-        constexpr auto expect = std::get<1>(GetMaskAndExpect(bitstring));
-        constexpr auto arg_masks = std::get<0>(GetArgInfo<args_count>(bitstring));
-        constexpr auto arg_shifts = std::get<1>(GetArgInfo<args_count>(bitstring));
+        constexpr auto mask_and_expect = GetMaskAndExpect(bitstring);
+        constexpr auto mask = std::get<0>(mask_and_expect);
+        constexpr auto expect = std::get<1>(mask_and_expect);
+        constexpr auto arg_info = GetArgInfo<args_count>(bitstring);
+        constexpr auto arg_masks = std::get<0>(arg_info);
+        constexpr auto arg_shifts = std::get<1>(arg_info);
 
         return [&]<size_t... iota>(std::index_sequence<iota...>) {
             return MatcherT(name, mask, expect, &VisitorCaller<FnT>::template Call<fn, arg_masks, arg_shifts, iota...>);

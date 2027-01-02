@@ -27,21 +27,21 @@ public:
     using handler_return_type = typename Visitor::instruction_return_type;
     using handler_function = handler_return_type (*)(Visitor&, opcode_type);
 
-    Matcher(const char* const name, opcode_type mask, opcode_type expected, handler_function func)
+    constexpr Matcher(const char* const name, opcode_type mask, opcode_type expected, handler_function func)
             : name{name}, mask{mask}, expected{expected}, fn{func} {}
 
     /// Gets the name of this type of instruction.
-    const char* GetName() const {
+    constexpr const char* GetName() const {
         return name;
     }
 
     /// Gets the mask for this instruction.
-    opcode_type GetMask() const {
+    constexpr opcode_type GetMask() const {
         return mask;
     }
 
     /// Gets the expected value after masking for this instruction.
-    opcode_type GetExpected() const {
+    constexpr opcode_type GetExpected() const {
         return expected;
     }
 

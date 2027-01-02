@@ -390,6 +390,12 @@ void Jit::DropScratch() {
     Common::Pool::DropKept();
 }
 
+void Jit::DropInterpretedCounts(SharedCode& shared) {
+    const auto begin = (reinterpret_cast<uintptr_t>(shared.interp_counts.data()) + 4095) & ~uintptr_t{4095};
+    const auto end = reinterpret_cast<uintptr_t>(shared.interp_counts.data() + shared.interp_counts.size()) & ~uintptr_t{4095};
+    madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+}
+
 std::shared_ptr<Jit::SharedCode> Jit::MakeSharedCode(UserConfig conf) {
     ASSERT(conf.shared_translations);
     return std::make_shared<SharedCode>(conf);
