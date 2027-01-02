@@ -384,6 +384,7 @@ protected:
     ArgCallback CallbackOf(FallbackMap::Kind kind, size_t bits) const;
     void EmitFallback(FallbackMap::Kind kind, const FallbackMap::Key& key);
     void MakeFallback(u64 function);
+    void ShareFallbacks(const std::string& aot_path);
     void CallFallback(FallbackMap::Function function) {
         MakeFallback(mcl::bit_cast<u64>(function));
         code.call(function);

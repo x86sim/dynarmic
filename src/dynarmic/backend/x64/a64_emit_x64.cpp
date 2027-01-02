@@ -1709,32 +1709,36 @@ std::vector<u8> A64EmitX64::ReadPersistentPool(const std::string& path) {
 }
 
 namespace {
-// The image's constants: the same bytes in every process with it. Content-addressed <aot>.prelude.<hash>: the first process publishes
-// them, the others map the file MAP_PRIVATE over their copy (a page written later becomes private again).
-// X86SIM_A64_PRELUDE_SHARE=0 turns it off.
-void ShareConstants(const std::string& aot_path, const BlockOfCode& code) {
-    const u64 lo = reinterpret_cast<u64>(code.getCode()), hi = (reinterpret_cast<u64>(code.GetConstantPoolData()) + code.GetConstantPoolUsedBytes()) & ~u64(0xFFF);
-    if (hi <= lo || (std::getenv("X86SIM_A64_PRELUDE_SHARE") && std::atoi(std::getenv("X86SIM_A64_PRELUDE_SHARE")) == 0)) {
-        return;
-    }
-    const u64 len = hi - lo;
-    const u8* const p = reinterpret_cast<const u8*>(lo);
-    u64 h = 0xcbf29ce484222325ull;
+// Files beside an image, with what is the same in every process that runs on it: <aot>.prelude.<hash>. The first process publishes
+// one, each maps it MAP_PRIVATE over its own memory (a page written later becomes private again). X86SIM_A64_PRELUDE_SHARE=0: none.
+bool SharesPrelude() {
+    return !(std::getenv("X86SIM_A64_PRELUDE_SHARE") && std::atoi(std::getenv("X86SIM_A64_PRELUDE_SHARE")) == 0);
+}
+
+constexpr u64 kHashStart = 0xcbf29ce484222325ull;
+u64 HashWords(u64 h, const u8* p, u64 len) {
     for (u64 i = 0; i + 8 <= len; i += 8) {
         u64 w;
         std::memcpy(&w, p + i, 8);
         h = (h ^ w) * 0x100000001b3ull;
     }
+    return h;
+}
+
+// Its descriptor; -1: there is none and it cannot be made, or it has another size. fill makes the len bytes at p that go into it.
+template<typename Fill>
+int OpenPublished(const std::string& aot_path, u64 hash, const u8* p, u64 len, Fill fill) {
     char hex[40];
-    std::snprintf(hex, sizeof hex, ".prelude.%016llx", static_cast<unsigned long long>(h));
+    std::snprintf(hex, sizeof hex, ".prelude.%016llx", static_cast<unsigned long long>(hash));
     const std::string file = aot_path + hex;
     int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         const std::string tmp = UniqueTmpPath(file);
         const int w = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (w < 0) {
-            return;
+            return -1;
         }
+        fill();
         u64 done = 0;
         while (done < len) {
             const ssize_t n = write(w, p + done, len - done);
@@ -1743,28 +1747,45 @@ void ShareConstants(const std::string& aot_path, const BlockOfCode& code) {
             }
             done += static_cast<u64>(n);
         }
+        const bool whole = done == len && fsync(w) == 0;  // (after a power failure it could have its name and zeros in it)
         close(w);
-        if (done != len || (link(tmp.c_str(), file.c_str()) != 0 && errno != EEXIST)) {
-            unlink(tmp.c_str());
-            return;
-        }
+        const bool there = whole && (link(tmp.c_str(), file.c_str()) == 0 || errno == EEXIST);
         unlink(tmp.c_str());
-        fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            return;
+        if (!there || (fd = open(file.c_str(), O_RDONLY | O_CLOEXEC)) < 0) {
+            return -1;
         }
     }
     struct stat st {};
-    bool same = fstat(fd, &st) == 0 && static_cast<u64>(st.st_size) == len;
-    if (same) {
-        void* chk = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-        same = chk != MAP_FAILED && std::memcmp(chk, p, len) == 0;
-        if (chk != MAP_FAILED) {
-            munmap(chk, len);
-        }
+    if (fstat(fd, &st) != 0 || static_cast<u64>(st.st_size) != len) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool MapPublished(int fd, u64 at, u64 len) {
+    return mmap(reinterpret_cast<void*>(at), len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0) != MAP_FAILED;
+}
+
+// The image's constants
+void ShareConstants(const std::string& aot_path, const BlockOfCode& code) {
+    const u64 lo = reinterpret_cast<u64>(code.getCode()), hi = (reinterpret_cast<u64>(code.GetConstantPoolData()) + code.GetConstantPoolUsedBytes()) & ~u64(0xFFF);
+    if (hi <= lo || !SharesPrelude()) {
+        return;
+    }
+    const u64 len = hi - lo;
+    const u8* const p = reinterpret_cast<const u8*>(lo);
+    const int fd = OpenPublished(aot_path, HashWords(kHashStart, p, len), p, len, [] {});
+    if (fd < 0) {
+        return;
+    }
+    void* chk = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    const bool same = chk != MAP_FAILED && std::memcmp(chk, p, len) == 0;
+    if (chk != MAP_FAILED) {
+        munmap(chk, len);
     }
     if (same) {
-        mmap(reinterpret_cast<void*>(lo), len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
+        MapPublished(fd, lo, len);
     }
     close(fd);
 }
@@ -2126,6 +2147,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                 patch_information.clear();
                 ClearFastDispatchTable();
                 ShareConstants(path, code);
+                ShareFallbacks(path);
                 return static_image.n_blocks;
             }
             static_image.Reset();
@@ -2425,6 +2447,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     ClearFastDispatchTable();
     if (!map_path.empty()) {
         ShareConstants(path, code);
+        ShareFallbacks(path);
     }
     return loaded;
 }
@@ -2746,6 +2769,50 @@ void A64EmitX64::ClearCache() {
     fastmem_recompile_markers.clear();
     reloc_entries.clear();
     final_jump.reset();
+}
+
+// A process uses a few of the fallbacks (MakeFallback), nearly each on a page of its own: 8 pages. They are the same in every process
+// with the same addresses, so the first one makes all of them into a file, 5 MB, of which memory holds what is used. Each process makes
+// one of each kind, order and size first. These have all the addresses, and the code of this build: their hash is the file's name.
+void A64EmitX64::ShareFallbacks(const std::string& aot_path) {
+    if (!SharesPrelude()) {
+        return;
+    }
+    const u64 begin = reinterpret_cast<u64>(fallbacks_begin);
+    const u64 lo = (begin + 0xFFF) & ~u64(0xFFF), hi = (begin + fallbacks_made.size() * FallbackMap::kBytes) & ~u64(0xFFF);
+    const auto for_each = [&](auto fn) {
+        for (const FallbackMap* map : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
+            for (const bool ordered : {false, true}) {
+                for (const size_t bits : FallbackMap::kBits) {
+                    for (int reg = 0; reg < 256; reg++) {
+                        if (const auto function = (*map)[{ordered, bits, reg / 16, reg % 16}]) {
+                            fn(mcl::bit_cast<u64>(function), reg == 0x88);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    code.EnableWriting();
+    u64 hash = HashWords(kHashStart, reinterpret_cast<const u8*>(&lo), sizeof lo);
+    for_each([&](u64 function, bool sample) {
+        if (sample) {
+            MakeFallback(function);
+            hash = HashWords(hash, reinterpret_cast<const u8*>(function), FallbackMap::kBytes);
+        }
+    });
+    const int fd = OpenPublished(aot_path, hash, reinterpret_cast<const u8*>(lo), hi - lo, [&] {
+        for_each([&](u64 function, bool) { MakeFallback(function); });
+    });
+    if (fd >= 0) {
+        if (MapPublished(fd, lo, hi - lo)) {
+            for (size_t i = (lo - begin + FallbackMap::kBytes - 1) / FallbackMap::kBytes; i < (hi - begin) / FallbackMap::kBytes; i++) {
+                fallbacks_made[i] = true;
+            }
+        }
+        close(fd);
+    }
+    code.DisableWriting();
 }
 
 size_t A64EmitX64::MakeImageFallbacks() {
