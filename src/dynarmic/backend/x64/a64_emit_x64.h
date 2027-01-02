@@ -531,7 +531,9 @@ public:
 protected:
     std::vector<FastmemTable::StaticEntry> static_fm_own;  // static fastmem sites when the index file is not mapped
     std::vector<u64> static_cbs_own;
-    void PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete);
+    std::array<u64, static_cast<size_t>(RelocKind::Count)> RelocBases() const;
+    struct IndexHeader;
+    bool WriteSharedImage(int image, const std::string& map_path, u64 cache_lo, u64 cache_hi);
     bool MapStaticIndex(const std::string& idx_path, u8* begin);
     tsl::robin_map<u64, DoNotFastmemMarker> fastmem_recompile_markers;
     std::set<DoNotFastmemMarker> do_not_fastmem;
