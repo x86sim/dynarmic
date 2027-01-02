@@ -223,9 +223,16 @@ protected:
     // x86Sim: 64K entries (1 MB) instead of 1M (16 MB, all touched when cleared): there is one Jit per guest thread
     // x86Sim: 256K entries (4 MB); 64K thrashed with 175K-750K-block hot sets (SpringBoard startup: ~35% in GetBlock).
     // x86Sim Speed 7: set per process before the emitter exists (SetFastDispatchEntries): 64K for daemons.
-    const size_t fast_dispatch_table_size = NextFastDispatchEntries();
-    const u64 fast_dispatch_table_mask = (fast_dispatch_table_size - 1) << 4;
-    static size_t NextFastDispatchEntries();
+    // That is the most: the table uses its first page, and twice as much each time too many entries took another's place
+    // (FastDispatchFill). Spread over all of it, the entries of a phone's processes, 4 MB, touched 42 MB.
+    static constexpr size_t kFirstFastDispatchEntries = 4096 / 16;
+    size_t fast_dispatch_entries = kFirstFastDispatchEntries;  // written under shared_mutex
+    size_t fast_dispatch_replaced = 0;                         // since it was made this big
+    std::array<u32*, 2> fast_dispatch_masks{};                 // the same in the code
+    bool FastDispatchGrows() const { return conf.shared_translations && GetBlockFillsFastDispatch(); }
+    void UseFastDispatchEntries(size_t n);
+    void GrowFastDispatchTable();
+    void EmitFastDispatchMask(Xbyak::Reg32 reg, size_t which);
     // x86Sim: mapped right after the code cache (a fixed address relative to it, so code that embeds the table's
     // address is identical in processes with the same code cache address: shared AOT image). 16-byte atomic entries.
     struct FastDispatchStorage {
@@ -328,7 +335,7 @@ protected:
     void EmitPinnedLoad(std::pair<size_t, size_t> which = kPinnedAll, std::optional<HostLoc> except = {});
     void LoadGuestX(const Xbyak::Reg64& dst, int guest);
     void StoreGuestX(int guest, const Xbyak::Reg64& src);
-    FastDispatchEntry* FastDispatchSlot(u64 location_descriptor) const;
+    FastDispatchEntry* FastDispatchSlot(u64 location_descriptor, size_t entries) const;
 
     void (*memory_read_128)();
     void (*memory_write_128)();
